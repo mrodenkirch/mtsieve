@@ -146,51 +146,11 @@ inline uint64_t   mmmMulmod(uint64_t a, uint64_t b, uint64_t p, uint64_t q)
       
    return (uint64_t) r;      
 }
-
-// Compute the residual of n (mod p)
-inline uint64_t   mmmN(uint64_t n, uint64_t p)
-{
-   if (n == 1)
-      return mmmOne(p);
-    
-   // list[0] = res(2^0), list[1] = res(2^1), list[2] = res(2^2), etc.
-   uint64_t list[64];
-   uint64_t bit = 0x01;
-   uint64_t value = 0;
-
-   list[0] = mmmOne(p);
-   
-   if (n & bit)
-   {
-      value = list[0];
-      n &= ~bit;
-   }
-   
-   for (uint32_t idx=1; idx<64; idx++)
-   {
-      bit <<= 1;
-      
-      // Need to compute for each power of 2
-      list[idx] = mmmAdd(list[idx-1], list[idx-1], p);
-      
-      if (n & bit)
-      {
-         value = mmmAdd(list[idx], value, p);
-         n &= ~bit;
-      }
-      
-      if (n == 0)
-         break;
-   }
-
-   return value;
-}
-
 // Compute the residual of b ^ n (mod p)
-inline uint64_t   mmmPowmod(uint64_t base, uint64_t exp, uint64_t p, uint64_t q)
+inline uint64_t   mmmPowmod(uint64_t resB, uint64_t exp, uint64_t p, uint64_t q)
 {
-   uint64_t x = mmmN(base, p);
-   uint64_t y = mmmN(1, p);
+   uint64_t x = resB;
+   uint64_t y = mmmOne(p);
    
    while (true)
    {
@@ -208,4 +168,29 @@ inline uint64_t   mmmPowmod(uint64_t base, uint64_t exp, uint64_t p, uint64_t q)
    // Should never get here
    return 0;
 }
+
+// Compute the residual of 2^64 (mod p)
+inline uint64_t   mmm2exp64(uint64_t p, uint64_t q, uint64_t res1)
+{
+	uint64_t t = mmmAdd(res1, res1, p);
+   
+   // t = res 4 (mod p)
+   t = mmmAdd(t, t, p);   // 4
+   
+	for (uint32_t i=0; i<5; i++)
+      t = mmmMulmod(t, t, p, q);   // 4^{2^5} = 2^64
+      
+	// t = res 2^64 (mod p)
+   return t;
+}
+
+// Compute the residual of n (mod p)
+inline uint64_t   mmmN(uint64_t n, uint64_t p, uint64_t q, uint64_t res2exp64)
+{
+   if (n == 1)
+      return mmmOne(p);
+    
+   return mmmMulmod(n, res2exp64, p, q);
+}
+
 #endif
