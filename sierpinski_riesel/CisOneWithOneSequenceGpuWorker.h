@@ -36,8 +36,6 @@ protected:
    CisOneWithOneSequenceHelper *ip_CisOneHelper;
    
    uint32_t          ii_MaxGpuFactors;
-   uint32_t          ii_ChunksPerGpuWorker;
-   uint32_t          ii_KernelWorkSize;
    
    GpuKernel        *ip_Kernel;
    
