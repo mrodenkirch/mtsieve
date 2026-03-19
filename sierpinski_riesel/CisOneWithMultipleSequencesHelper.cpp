@@ -210,8 +210,6 @@ void  CisOneWithMultipleSequencesHelper::BuildCongruenceTables(void)
             
          seqPtr = (seq_t *) seqPtr->next;
       }
-      
-      printf("%u\n", r);
    }
    
    for (h=0; h<ii_PowerResidueLcm; h++)
