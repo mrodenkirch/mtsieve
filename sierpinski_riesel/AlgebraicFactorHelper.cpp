@@ -521,9 +521,13 @@ uint64_t  AlgebraicFactorHelper::RemoveComplexRoot(seq_t *seqPtr)
          // For c = +1, n must be odd in order for root^(n/f)+1 to be a factor
          if (seqPtr->c == +1 && (n - ii)%2 == 0)
          {
-            // If z and n are even, then n%z will never be 0 so we can skip this z.
+            // If z is even and n is odd, then n%z will never be 0 so we can skip this z.
             if (z%2 == 0)
+			{
+              ip_App->WriteToConsole(COT_OTHER, "(cr) Sequence has no algebraic factors: %" PRIu64"*%u^n%+" PRId64"",
+                                     seqPtr->k, ii_Base, seqPtr->c);
                continue;
+			}
             
             n += z;
          }
