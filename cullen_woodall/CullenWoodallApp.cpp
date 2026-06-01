@@ -518,6 +518,28 @@ void  CullenWoodallApp::SetInitialTerms(void)
         il_TermCount += (ii_MaxN - ii_MinN + 1);
      }
 
+     if (ii_Base & 1)
+     {
+        uint32_t n = ((ii_MinN & 1) ? ii_MinN : ii_MinN +1);
+        
+        for (; n<=ii_MaxN; n+=2)
+        {
+            if (iv_CullenTerms[BIT(n)])
+            {
+               il_TermCount--;
+               evenCount++;
+               iv_CullenTerms[BIT(n)] = false;
+            }
+
+            if (iv_WoodallTerms[BIT(n)])
+            {
+               il_TermCount--;
+               evenCount++;
+               iv_WoodallTerms[BIT(n)] = false;
+            }
+        }
+     }
+
       count = GetFactorList(ii_Base, roots, powers);
       
       for (uint32_t idx=0; idx<count; idx++)
@@ -546,6 +568,9 @@ void  CullenWoodallApp::SetInitialTerms(void)
          }
       }
 
+      if (evenCount > 0)
+         WriteToConsole(COT_OTHER, "%d terms removed because the term is even", evenCount);
+      
       if (gcdCount > 0)
          WriteToConsole(COT_OTHER, "%d terms removed because gcd(b,n) > 1", gcdCount);
    }
