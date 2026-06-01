@@ -28,12 +28,13 @@ protected:
    
    void              GetRoot(uint64_t theNumber, uint64_t *root, uint32_t *power);
    
+   uint32_t          GetFactorList(uint64_t the_number, uint64_t *factor_list, uint32_t *power_list);
+   
 private:   
    // These variables are used by this class when looking for algebraic factors.
    std::vector<uint64_t>  iv_SmallPrimes;
    
    void              GetSmallPrimes(void);
-   uint32_t          GetFactorList(uint64_t the_number, uint64_t *factor_list, uint32_t *power_list);
 };
 
 #endif

@@ -39,6 +39,9 @@ CullenWoodallGpuWorker::CullenWoodallGpuWorker(uint32_t myId, App *theApp) : Wor
    if (ip_CullenWoodallApp->IsWoodallSearch())
       snprintf(defines[defineCount++], 50, "#define CHECK_WOODALL");
    
+   if (ip_CullenWoodallApp->IsDualSearch())
+      snprintf(defines[defineCount++], 50, "#define DUAL_SEARCH");
+  
    snprintf(defines[defineCount++], 50, "#define D_MAX_FACTORS %d", ii_MaxGpuFactors);
    
    for (idx=0; idx<defineCount; idx++)
@@ -83,7 +86,7 @@ void  CullenWoodallGpuWorker::TestMegaPrimeChunk(void)
    // which will speed up testing for the next range of p.
    if (il_PrimeList[0] > il_NextTermsBuild)
    {
-      ii_Groups = ip_CullenWoodallApp->GetTerms(ii_Terms, ii_MaxGpuSteps, ii_GroupSize);
+      ii_Groups = ip_CullenWoodallApp->GetTerms(ii_Terms, ip_CullenWoodallApp->IsDualSearch(), ii_MaxGpuSteps, ii_GroupSize);
       
       il_NextTermsBuild = (il_PrimeList[0] << 1);
    }

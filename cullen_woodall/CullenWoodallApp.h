@@ -35,6 +35,7 @@ public:
    
    bool              IsCullenSearch() { return ib_Cullen; };
    bool              IsWoodallSearch() { return ib_Woodall; };
+   bool              IsDualSearch() { return ib_Dual; }
    
    int32_t           GetBase(void) { return ii_Base; };
    int32_t           GetMinN(void) { return ii_MinN; };
@@ -48,7 +49,7 @@ public:
    
    uint64_t          GetTermCount(void) { return il_TermCount; };
    
-   uint32_t          GetTerms(uint32_t *terms, uint32_t maxTermsInGroup, uint32_t groupSize);
+   uint32_t          GetTerms(uint32_t *terms, bool ascendingN, uint32_t maxTermsInGroup, uint32_t groupSize);
    
 protected:
    void              PreSieveHook(void) {};
@@ -87,6 +88,7 @@ private:
    bool              ib_UseAvx;
    bool              ib_Woodall;
    bool              ib_Cullen;
+   bool              ib_Dual;
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
    uint32_t          ii_MaxGpuSteps;

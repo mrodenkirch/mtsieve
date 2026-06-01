@@ -30,7 +30,8 @@ protected:
    void              NotifyPrimeListAllocated(uint32_t primesInList) {}
    
 private:   
-   void              TestSmallPrimes(uint64_t *ps);
+   void              TestDual(uint64_t thePrime);
+   void              TestSmallPrime(uint64_t thePrime);
    void              TestLargePrimes(uint64_t *ps, MpArithVec mp);
 
 #ifdef USE_X86

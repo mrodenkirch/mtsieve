@@ -47,6 +47,16 @@ void collectFactor(uint        n,
             device long4      *factors);
 #endif
 
+void dualTest(                ulong  thePrime,                       
+              __global const  uint  *terms,
+     volatile __global        uint  *factorCount,
+              __global        long4 *factors);
+
+void nondualTest(                ulong  thePrime,                       
+                 __global const  uint  *terms,
+        volatile __global        uint  *factorCount,
+                 __global        long4 *factors);
+				 
 ulong invmod(ulong a, ulong p);
 
 ulong mmmInvert(ulong _p);
@@ -55,7 +65,8 @@ ulong mmmR2(ulong _p, ulong _q, ulong _one);
 ulong mmmAdd(ulong a, ulong b, ulong _p);
 ulong mmmSub(ulong a, ulong b, ulong _p);
 ulong mmmMulmod(ulong a, ulong b, ulong _p, ulong _q);
-ulong mmmN(ulong n, ulong _p, ulong _q, ulong _r2);
+ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2);
+ulong mmmResToN(ulong res, ulong _p, ulong _q);
 ulong mmmPowmod(ulong resB, ulong exp, ulong _p, ulong _q, ulong _one);
 
 #if defined(USE_OPENCL)
@@ -79,6 +90,95 @@ kernel void cw_kernel(device const  ulong *primes,
 
    ulong thePrime = primes[gid];
 
+#ifdef DUAL_SEARCH
+   dualTest(thePrime, terms, factorCount, factors);
+#else
+   nondualTest(thePrime, terms,  factorCount, factors);
+#endif
+}
+
+void dualTest(                ulong  thePrime,                       
+              __global const  uint  *terms,
+     volatile __global        uint  *factorCount,
+              __global        long4 *factors)
+{
+   ulong powers[D_MAX_POWERS+1];
+
+   ulong _q = mmmInvert(thePrime);
+   ulong _one = mmmOne(thePrime);
+   ulong _r2 = mmmR2(thePrime, _q, _one);
+
+   uint theN = terms[0];
+
+   powers[1] = mmmNToRes(BASE, thePrime, _q, _r2);
+   powers[2] = mmmMulmod(powers[1], powers[1], thePrime, _q);
+
+   if (BASE & 1)
+   {
+      // If the base is odd, then all n must be even and thus the difference
+      // between any two remaining n for the base must also be even.
+      for (size_t idx=4; idx<D_MAX_POWERS+1; idx+=2)
+         powers[idx] = mmmMulmod(powers[idx-2], powers[2], thePrime, _q);
+   }
+   else
+   {
+      for (size_t idx=3; idx<D_MAX_POWERS+1; idx++)
+        powers[idx] = mmmMulmod(powers[idx-1], powers[1], thePrime, _q);
+   }
+      
+   ulong res = mmmPowmod(powers[1], terms[0], thePrime, _q, _one);
+
+   ulong rem = mmmResToN(res, thePrime, _q);
+
+#ifdef CHECK_WOODALL
+	if (rem == terms[0])
+      collectFactor(theN, -theN, thePrime, factorCount, factors);
+#endif
+
+#ifdef CHECK_CULLEN
+	if (rem + terms[0] == thePrime)
+      collectFactor(theN, theN, thePrime, factorCount, factors);
+#endif
+   
+   for (uint tIdx=1; ; tIdx++)
+   {
+      uint prevN = theN;
+      theN = terms[tIdx];
+      
+      if (theN == 0)
+         break;
+      
+      uint power = theN - prevN;
+
+      // Our table isn't infinite in size, so we'll break down the power into smaller
+      // chunks.  At worst this might cause an extra mulmod or two every once in a while.
+      while (power > D_MAX_POWERS)
+      {
+         res = mmmMulmod(res, powers[D_MAX_POWERS], thePrime, _q);
+         power -= D_MAX_POWERS;
+      }
+
+      res = mmmMulmod(res, powers[power], thePrime, _q);
+
+      rem = mmmResToN(res, thePrime, _q);
+
+#ifdef CHECK_WOODALL
+      if (rem == theN)
+         collectFactor(theN, -theN, thePrime, factorCount, factors);
+#endif
+
+#ifdef CHECK_CULLEN
+      if (rem + theN == thePrime || rem + theN == 0)
+         collectFactor(theN, theN, thePrime, factorCount, factors);
+#endif
+   };
+}
+
+void nondualTest(                ulong  thePrime,                       
+                 __global const  uint  *terms,
+        volatile __global        uint  *factorCount,
+                 __global        long4 *factors)
+{
    ulong powers[D_MAX_POWERS+1];
    ulong resC[D_MAX_POWERS+1];
    ulong resW[D_MAX_POWERS+1];
@@ -117,27 +217,27 @@ kernel void cw_kernel(device const  ulong *primes,
 
    uint theN = terms[0];
 
-   ulong resI = mmmN(inverse, thePrime, _q, _r2);
+   ulong resI = mmmNToRes(inverse, thePrime, _q, _r2);
    ulong rem = mmmPowmod(resI, theN, thePrime, _q, _one);
 
 #ifdef CHECK_CULLEN
-   ulong cullen  = mmmN(thePrime - theN, thePrime, _q, _r2);
+   ulong cullen  = mmmNToRes(thePrime - theN, thePrime, _q, _r2);
       
    if (rem == cullen)
       collectFactor(theN, +1, thePrime, factorCount, factors);
 #endif
 
 #ifdef CHECK_WOODALL
-   ulong woodall = mmmN(theN, thePrime, _q, _r2);
+   ulong woodall = mmmNToRes(theN, thePrime, _q, _r2);
 
    if (rem == woodall)
       collectFactor(theN, -1, thePrime, factorCount, factors);
 #endif
 
-   powers[1] = mmmN(BASE, thePrime, _q, _r2);
+   powers[1] = mmmNToRes(BASE, thePrime, _q, _r2);
    powers[2] = mmmMulmod(powers[1], powers[1], thePrime, _q);
 
-   resC[1] = mmmN(thePrime - 1, thePrime, _q, _r2);
+   resC[1] = mmmNToRes(thePrime - 1, thePrime, _q, _r2);
    resW[1] = _one;
 
    resC[2] = mmmAdd(resC[1], resC[1], thePrime);
@@ -190,6 +290,7 @@ kernel void cw_kernel(device const  ulong *primes,
       }
 
       rem = mmmMulmod(rem, powers[power], thePrime, _q);
+	  
 #ifdef CHECK_CULLEN
       cullen = mmmSub(cullen, resC[power], thePrime);
 #endif
@@ -262,9 +363,15 @@ ulong mmmSub(ulong a, ulong b, ulong _p)
 }
 
 // Compute the residual of n (mod p)
-ulong mmmN(ulong n, ulong _p, ulong _q, ulong _r2)
+ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2)
 {
    return mmmMulmod(n, _r2, _p, _q);
+}
+
+// Convert a residual back to n
+ulong mmmResToN(ulong res, ulong _p, ulong _q)
+{
+   return mmmMulmod(res, 1, _p, _q);
 }
 
 // Compute the residual of b ^ n (mod p)

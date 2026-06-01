@@ -60,6 +60,36 @@ void  CullenWoodallWorker::TestMegaPrimeChunk(void)
    uint64_t ps[4];
    uint32_t maxPForSmallPrimeLogic = ((ii_Base < ii_MaxN) ? (ii_MaxN + 1) : (ii_Base + 1));
    
+   if (ip_CullenWoodallApp->IsDualSearch())
+   {
+      for (uint32_t pIdx=0; pIdx<ii_PrimesInList; pIdx++)
+      {
+         uint64_t thePrime = il_PrimeList[pIdx];
+         
+         // Every once in a while rebuild the term lists as it will have fewer entries
+         // which will speed up testing for the next range of p.
+         // Unlike the GPU, we will put all terms into one group.
+         if (thePrime > il_NextTermsBuild)
+         {
+            ip_CullenWoodallApp->GetTerms(ii_Terms, true, ii_MaxTermCount, ii_MaxTermCount);
+            
+            il_NextTermsBuild = (thePrime << 1);
+         }
+
+         if (ii_Terms[0] == 0)
+            break;
+
+         TestDual(thePrime);
+      
+         SetLargestPrimeTested(thePrime, 1);
+         
+         if (thePrime > maxPrime)
+            break;
+      }
+
+      return;
+   }
+   
    for (uint32_t pIdx=0; pIdx<ii_PrimesInList; pIdx+=4)
    {
       ps[0] = il_PrimeList[pIdx+0];
@@ -72,13 +102,21 @@ void  CullenWoodallWorker::TestMegaPrimeChunk(void)
       // Unlike the GPU, we will put all terms into one group.
       if (ps[0] > il_NextTermsBuild)
       {
-         ip_CullenWoodallApp->GetTerms(ii_Terms, ii_MaxTermCount, ii_MaxTermCount);
+         ip_CullenWoodallApp->GetTerms(ii_Terms, (ps[0] < maxPForSmallPrimeLogic), ii_MaxTermCount, ii_MaxTermCount);
          
          il_NextTermsBuild = (ps[3] << 1);
       }
       
+      if (ii_Terms[0] == 0)
+         break;
+
       if (ps[0] < maxPForSmallPrimeLogic)
-         TestSmallPrimes(ps);
+      {
+         TestSmallPrime(ps[0]);
+         TestSmallPrime(ps[1]);
+         TestSmallPrime(ps[2]);
+         TestSmallPrime(ps[3]);
+      }
       else
       {
 #ifdef USE_X86
@@ -104,7 +142,7 @@ void  CullenWoodallWorker::TestMiniPrimeChunk(uint64_t *miniPrimeChunk)
    // Unlike the GPU, we will put all terms into one group.
    if (miniPrimeChunk[0] > il_NextTermsBuild)
    {
-      ip_CullenWoodallApp->GetTerms(ii_Terms, ii_MaxTermCount, ii_MaxTermCount);
+      ip_CullenWoodallApp->GetTerms(ii_Terms, true, ii_MaxTermCount, ii_MaxTermCount);
       
       il_NextTermsBuild = (miniPrimeChunk[AVX_ARRAY_SIZE-1] << 1);
    }
@@ -117,74 +155,136 @@ void  CullenWoodallWorker::TestMiniPrimeChunk(uint64_t *miniPrimeChunk)
 
 // For small p, we need to iterate from minn to maxn as the large prime algorithm
 // does not work correctly when p < maxN.
-void  CullenWoodallWorker::TestSmallPrimes(uint64_t *ps)
+void  CullenWoodallWorker::TestDual(uint64_t thePrime)
 {
    uint32_t theN, prevN;
-   int32_t  termIndex, maxIndex;
    uint32_t power;
-   uint64_t thePrime;
+   uint64_t rem, temp;
+   
+   MpRes    powers[MAX_POWERS+1];
+   MpRes    res;
+      
+   MpArith mp(thePrime);
+   const MpRes resBase = mp.nToRes(ii_Base);
+            
+   BuildListOfPowers(resBase, thePrime, mp, MAX_POWERS+1, powers);
+   
+   theN = ii_Terms[0];
+   
+   // Compute our starting term
+   res = mp.pow(resBase, theN);
+   
+   rem = mp.resToN(res);
+   
+   temp = theN;
+   
+   if (temp >= thePrime)
+      temp %= thePrime;
+
+   if (rem == temp)
+      ip_CullenWoodallApp->ReportFactor(thePrime, theN, -theN);
+
+   if (rem + temp == thePrime || rem + temp == 0)
+      ip_CullenWoodallApp->ReportFactor(thePrime, theN, +theN);
+     
+   for (uint32_t tIdx=1; ; tIdx++)
+   {
+      prevN = theN;
+      
+      theN = ii_Terms[tIdx];
+      
+      if (theN == 0)
+         break;
+      
+      power = theN - prevN;
+
+      // Our table isn't infinite in size, so we'll break down the power into smaller
+      // chunks.  At worst this might cause an extra mulmod or two every once in a while.
+      while (power > MAX_POWERS)
+      {
+         res = mp.mul(res, powers[MAX_POWERS]);
+         power -= MAX_POWERS;
+      }
+
+      res = mp.mul(res, powers[power]);
+
+      rem = mp.resToN(res);
+
+      temp = theN;
+      
+      if (temp >= thePrime)
+         temp %= thePrime;
+   
+      if (rem == temp)
+         ip_CullenWoodallApp->ReportFactor(thePrime, theN, -theN);
+
+      if (rem + temp == thePrime || rem + temp == 0)
+         ip_CullenWoodallApp->ReportFactor(thePrime, theN, +theN);
+   };
+}
+
+// For small p, we need to iterate from minn to maxn as the large prime algorithm
+// does not work correctly when p < maxN.
+void  CullenWoodallWorker::TestSmallPrime(uint64_t thePrime)
+{
+   uint32_t theN, prevN;
+   uint32_t power;
    
    MpRes    powers[MAX_POWERS+1];
    MpRes    res, resCW;
-   
-   if (ip_CullenWoodallApp->GetTermCount() == 0)
+         
+   if (ii_Base % thePrime == 0)
       return;
    
-   maxIndex = 0;
-   while (ii_Terms[maxIndex] > 0)
-      maxIndex++;
-      
-   for (int i=0; i<4; i++)
+   MpArith mp(thePrime);
+   const MpRes resBase = mp.nToRes(ii_Base);
+   const MpRes pOne = mp.one();
+   const MpRes mOne = mp.sub(mp.zero(), pOne);
+   
+   BuildListOfPowers(resBase, thePrime, mp, MAX_POWERS+1, powers);
+   
+   theN = ii_Terms[0];
+   
+   // Compute our starting term
+   res = mp.pow(resBase, theN);
+
+   resCW = mp.mul(res, mp.nToRes(theN));
+   
+   if (resCW == pOne)
+      ip_CullenWoodallApp->ReportFactor(thePrime, theN, -1);
+
+   if (resCW == mOne)
+      ip_CullenWoodallApp->ReportFactor(thePrime, theN, +1);
+
+   for (uint32_t tIdx=1; ; tIdx++)
    {
-      thePrime = ps[i];
+      prevN = theN;
       
-      if (ii_Base % thePrime == 0)
-         continue;
+      theN = ii_Terms[tIdx];
       
-      MpArith mp(thePrime);
-      const MpRes resBase = mp.nToRes(ii_Base);
-      const MpRes pOne = mp.one();
-      const MpRes mOne = mp.sub(mp.zero(), pOne);
+      if (theN == 0)
+         break;
       
-      termIndex = maxIndex - 1;
+      power = theN - prevN;
 
-      prevN = theN = ii_Terms[termIndex];
-         
-      BuildListOfPowers(resBase, thePrime, mp, MAX_POWERS+1, powers);
-      
-      // Compute our starting term
-      res = mp.pow(resBase, theN);
-      
-      // Note that the terms start at max N and decrease
-      termIndex--;
-      while (termIndex >= 0)
+      // Our table isn't infinite in size, so we'll break down the power into smaller
+      // chunks.  At worst this might cause an extra mulmod or two every once in a while.
+      while (power > MAX_POWERS)
       {
-         theN = ii_Terms[termIndex];
-         
-         power = theN - prevN;
+         res = mp.mul(res, powers[MAX_POWERS]);
+         power -= MAX_POWERS;
+      }
 
-         // Our table isn't infinite in size, so we'll break down the power into smaller
-         // chunks.  At worst this might cause an extra mulmod or two every once in a while.
-         while (power > MAX_POWERS)
-         {
-            res = mp.mul(res, powers[MAX_POWERS]);
-            power -= MAX_POWERS;
-         }
+      res = mp.mul(res, powers[power]);
 
-         res = mp.mul(res, powers[power]);
+      resCW = mp.mul(res, mp.nToRes(theN));
+      
+      if (resCW == pOne)
+         ip_CullenWoodallApp->ReportFactor(thePrime, theN, -1);
 
-         resCW = mp.mul(res, mp.nToRes(theN));
-         
-         if (resCW == pOne)
-            ip_CullenWoodallApp->ReportFactor(thePrime, theN, -1);
-
-         if (resCW == mOne)
-            ip_CullenWoodallApp->ReportFactor(thePrime, theN, +1);
-
-         prevN = theN;
-         termIndex--;
-      };
-   }
+      if (resCW == mOne)
+         ip_CullenWoodallApp->ReportFactor(thePrime, theN, +1);
+   };
 }
 
 // We're trying to determine if n*b^n (mod p) = +1/-1.  This requires an two

@@ -23,7 +23,7 @@
 #define APP_NAME        "gcwsieve"
 #endif
 
-#define APP_VERSION     "1.5.5"
+#define APP_VERSION     "1.6.0"
 
 #define BIT(n)        ((n) - ii_MinN)
 
@@ -36,7 +36,7 @@ App *get_app(void)
 
 CullenWoodallApp::CullenWoodallApp(void) : AlgebraicFactorApp()
 {
-   SetBanner(APP_NAME " v" APP_VERSION ", a program to find factors numbers of the form n*b^n+1 and n*b^n-1");
+   SetBanner(APP_NAME " v" APP_VERSION ", a program to find factors numbers of the form n*b^n+/-1 or b^n+/n");
    SetLogFileName("gcwsieve.log");
 
    ii_Base = 0;
@@ -45,6 +45,7 @@ CullenWoodallApp::CullenWoodallApp(void) : AlgebraicFactorApp()
    ib_UseAvx = false;
    ib_Cullen = false;
    ib_Woodall = false;
+   ib_Dual = false;
    it_Format = FF_ABC;
 
    SetAppMinPrime(3);
@@ -60,6 +61,7 @@ void CullenWoodallApp::Help(void)
    FactorApp::ParentHelp();
 
    printf("-b --base=b           Base to search\n");
+   printf("-z --dual             Search b^n+/-n form\n");
    printf("-n --min_n=n          Minimum n to search\n");
    printf("-N --max_n=N          Maximum N to search\n");
    printf("-a --useavx           Use AVX routines (if available)\n");
@@ -75,9 +77,10 @@ void  CullenWoodallApp::AddCommandLineOptions(std::string &shortOpts, struct opt
 {
    FactorApp::ParentAddCommandLineOptions(shortOpts, longOpts);
 
-   shortOpts += "aDb:n:N:s:f:";
+   shortOpts += "azb:n:N:s:f:";
 
    AppendLongOpt(longOpts, "base",           required_argument, 0, 'b');
+   AppendLongOpt(longOpts, "dual",           no_argument,       0, 'z');
    AppendLongOpt(longOpts, "min_n",          required_argument, 0, 'n');
    AppendLongOpt(longOpts, "max_n",          required_argument, 0, 'N');
    AppendLongOpt(longOpts, "useavx",         no_argument,       0, 'a');
@@ -120,6 +123,11 @@ parse_t CullenWoodallApp::ParseOption(int opt, char *arg, const char *source)
          status = P_SUCCESS;
          break;
          
+      case 'z':
+         ib_Dual = true;
+         status = P_SUCCESS;
+         break;
+         
       case 'f':
          status = Parser::Parse(arg, "AL", value);
          
@@ -159,7 +167,10 @@ void CullenWoodallApp::ValidateOptions(void)
 {
    if (it_Format == FF_UNKNOWN)
       FatalError("the specified file format in not valid, use A (ABC) or L (LLR)");
-      
+
+   if (ib_Dual && it_Format == FF_LLR)
+      FatalError("LLR format is not supported for dual searches");
+   
    if (is_InputTermsFileName.length() > 0)
    {
       ProcessInputTermsFile(false);
@@ -202,10 +213,11 @@ void CullenWoodallApp::ValidateOptions(void)
       std::fill(iv_WoodallTerms.begin(), iv_WoodallTerms.end(), false);
       
       SetInitialTerms();
-      
-      EliminateGfnAndMersenneTerms();
+   
+      if (!ib_Dual)
+         EliminateGfnAndMersenneTerms();
    }
-      
+
    if (is_OutputTermsFileName.length() == 0)
    {
       char fileName[20];
@@ -216,11 +228,14 @@ void CullenWoodallApp::ValidateOptions(void)
    
    FactorApp::ParentValidateOptions();
    
-   // This is only done when starting a new sieve, but has to be done
-   // after the call to ParentValidateOptions() as that method will 
-   // open the factor file that algebraic factors will be written to.
-   if (is_InputTermsFileName.length() == 0)
-      EliminateTermsWithAlgebraicFactors();
+   if (!ib_Dual)
+   {
+      // This is only done when starting a new sieve, but has to be done
+      // after the call to ParentValidateOptions() as that method will 
+      // open the factor file that algebraic factors will be written to.
+      if (is_InputTermsFileName.length() == 0)
+         EliminateTermsWithAlgebraicFactors();
+   }
 
    uint32_t pForSingleWorker = ((ii_Base < ii_MaxN) ? (ii_MaxN + 1) : (ii_Base + 1));
    
@@ -263,6 +278,12 @@ void CullenWoodallApp::ProcessInputTermsFile(bool haveBitMap)
    if (fgets(buffer, sizeof(buffer), fPtr) == NULL)
       FatalError("File %s is empty", is_InputTermsFileName.c_str());
 
+   if (sscanf(buffer, "ABC %d^$a$b // Sieved to %" SCNu64"", &ii_Base, &p) == 2)
+   {
+      format = FF_ABC;
+      ib_Dual = true;
+   }
+         
    if (sscanf(buffer, "ABC $a*%d^$a$b // Sieved to %" SCNu64"", &ii_Base, &p) == 2)
       format = FF_ABC;
       
@@ -283,6 +304,12 @@ void CullenWoodallApp::ProcessInputTermsFile(bool haveBitMap)
       {
          if (sscanf(buffer, "%u %d", &n, &c) != 2)
             FatalError("Line %s is malformed", buffer);
+
+         if (ib_Dual)
+         {
+            if (n != abs(c))
+               FatalError("Line %s is malformed", buffer);
+         }
       }
       
       if (format == FF_LLR)
@@ -300,10 +327,9 @@ void CullenWoodallApp::ProcessInputTermsFile(bool haveBitMap)
 
       if (haveBitMap)
       {
-         if (c == +1)
+         if (c > 0)
             iv_CullenTerms[BIT(n)] = true;
-         
-         if (c == -1)
+         else
             iv_WoodallTerms[BIT(n)] = true;
             
          il_TermCount++;
@@ -316,10 +342,9 @@ void CullenWoodallApp::ProcessInputTermsFile(bool haveBitMap)
          if (n > ii_MaxN)
             ii_MaxN = n;
 
-         if (c == +1)
+         if (c > 0)
             ib_Cullen = true;
-
-         if (c == -1)
+         else
             ib_Woodall = true;
       }
    }
@@ -332,17 +357,28 @@ bool CullenWoodallApp::ApplyFactor(uint64_t theFactor, const char *term)
    uint32_t n1, b, n2;
    int32_t  c;
    
-   if (sscanf(term, "%u*%u^%u%d", &n1, &b, &n2, &c) != 4)
-      FatalError("Could not parse term %s\n", term);
-
+   if (ib_Dual)
+   {
+      if (sscanf(term, "%u^%u%d", &b, &n1, &c) != 3)
+         FatalError("Could not parse term %s\n", term);
+      
+      if (n1 != abs(c))
+         FatalError("Could not parse term %s\n", term);
+   }
+   else 
+   {
+      if (sscanf(term, "%u*%u^%u%d", &n1, &b, &n2, &c) != 4)
+         FatalError("Could not parse term %s\n", term);
+      
+      if (c != -1 && c != +1)
+         FatalError("c (%d) is neither +1 nor -1 for term %s\n", c, term);
+      
+      if (n1 != n2)
+         FatalError("n values for term %s do not match (%u != %u)\n", term, n1, n2);
+   }
+   
    if (b != ii_Base)
       FatalError("base is correct for term %s (%u != %u)\n", term, ii_Base, b);
-   
-   if (c != -1 && c != +1)
-      FatalError("c (%d) is neither +1 nor -1 for term %s\n", c, term);
-   
-   if (n1 != n2)
-      FatalError("n values for term %s do not match (%u != %u)\n", term, n1, n2);
    
    if (n1 < ii_MinN || n1 > ii_MaxN)
       return false;
@@ -352,14 +388,14 @@ bool CullenWoodallApp::ApplyFactor(uint64_t theFactor, const char *term)
    uint64_t bit = BIT(n1);
    
    // No locking is needed because the Workers aren't running yet
-   if (c == +1 && iv_CullenTerms[bit])
+   if (c > 0 && iv_CullenTerms[bit])
    {
       iv_CullenTerms[bit] = false;
       il_TermCount--;
       return true;
    }
    
-   if (c == -1 && iv_WoodallTerms[bit])
+   if (c < 0 && iv_WoodallTerms[bit])
    {
       iv_WoodallTerms[bit] = false;
       il_TermCount--;
@@ -381,7 +417,12 @@ void CullenWoodallApp::WriteOutputTermsFile(uint64_t largestPrime)
    ip_FactorAppLock->Lock();
 
    if (it_Format == FF_ABC)
-      fprintf(fPtr, "ABC $a*%u^$a$b // Sieved to %" PRIu64"\n", ii_Base, largestPrime);
+   {
+      if (ib_Dual)
+         fprintf(fPtr, "ABC %u^$a$b // Sieved to %" PRIu64"\n", ii_Base, largestPrime);
+      else
+         fprintf(fPtr, "ABC $a*%u^$a$b // Sieved to %" PRIu64"\n", ii_Base, largestPrime);
+   }
    else
       fprintf(fPtr, "ABC $a*$b^$a$c // Sieved to %" PRIu64"\n", largestPrime);
 
@@ -393,20 +434,30 @@ void CullenWoodallApp::WriteOutputTermsFile(uint64_t largestPrime)
       {
          termsCounted++;
          
-         if (it_Format == FF_ABC)
-            fprintf(fPtr, "%u +1\n", n);
+         if (ib_Dual)
+            fprintf(fPtr, "%u +%u\n", n, n);
          else
-            fprintf(fPtr, "%u %u +1\n", n, ii_Base);
+         {
+            if (it_Format == FF_ABC)
+               fprintf(fPtr, "%u +1\n", n);
+            else
+               fprintf(fPtr, "%u %u +1\n", n, ii_Base);
+         }
       }
       
       if (iv_WoodallTerms[bit])
       {
          termsCounted++;
          
-         if (it_Format == FF_ABC)
-            fprintf(fPtr, "%u -1\n", n);
+         if (ib_Dual)
+            fprintf(fPtr, "%u -%u\n", n, n);
          else
-            fprintf(fPtr, "%u %u -1\n", n, ii_Base);
+         {
+            if (it_Format == FF_ABC)
+               fprintf(fPtr, "%u -1\n", n);
+            else
+               fprintf(fPtr, "%u %u -1\n", n, ii_Base);
+         }
       }
    }
 
@@ -420,48 +471,113 @@ void CullenWoodallApp::WriteOutputTermsFile(uint64_t largestPrime)
 
 void CullenWoodallApp::GetExtraTextForSieveStartedMessage(char *extraText, uint32_t maxTextLength)
 {
-   if (ib_Cullen && ib_Woodall)
-      snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n+/-1", ii_MinN, ii_MaxN, ii_Base);
-   else if (ib_Cullen)
-      snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n+1", ii_MinN, ii_MaxN, ii_Base);
+   if (ib_Dual)
+   {
+      if (ib_Cullen && ib_Woodall)
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, %u^n+/-n", ii_MinN, ii_MaxN, ii_Base);
+      else if (ib_Cullen)
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, %u^n+n", ii_MinN, ii_MaxN, ii_Base);
+      else
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, %u^n-n", ii_MinN, ii_MaxN, ii_Base);
+   }
    else
-      snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n-1", ii_MinN, ii_MaxN, ii_Base);
+   {
+      if (ib_Cullen && ib_Woodall)
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n+/-1", ii_MinN, ii_MaxN, ii_Base);
+      else if (ib_Cullen)
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n+1", ii_MinN, ii_MaxN, ii_Base);
+      else
+         snprintf(extraText, maxTextLength, "%u <= n <= %u, n*%u^n-1", ii_MinN, ii_MaxN, ii_Base);
+   }
 }
 
 void  CullenWoodallApp::SetInitialTerms(void)
 {
    uint32_t   n;
    uint32_t   evenCount = 0;
+   uint32_t   gcdCount = 0;
 
    // Reset this
    il_TermCount = 0;
-
-   for (n=ii_MinN; n<=ii_MaxN; n++)
+      
+   if (ib_Dual)
    {
-      // If n and b are both odd, then both n*b^n+1 and n*b^n-1 are even
-      // so we don't need to add them
-      if (n & 1 && ii_Base & 1)
+      uint64_t roots[10];
+      uint32_t powers[10];
+      uint32_t count;
+
+     if (ib_Cullen)
+     {
+        std::fill(iv_CullenTerms.begin(), iv_CullenTerms.end(), true);
+        il_TermCount += (ii_MaxN - ii_MinN + 1);
+     }
+     
+     if (ib_Woodall)
+     {
+        std::fill(iv_WoodallTerms.begin(), iv_WoodallTerms.end(), true);
+        il_TermCount += (ii_MaxN - ii_MinN + 1);
+     }
+
+      count = GetFactorList(ii_Base, roots, powers);
+      
+      for (uint32_t idx=0; idx<count; idx++)
       {
-         if (ib_Cullen) evenCount++;
-         if (ib_Woodall) evenCount++;
-         continue;
+         n = roots[idx];
+         while (n < ii_MinN)
+            n += roots[idx];
+
+         while (n <= ii_MaxN)
+         {
+            if (iv_CullenTerms[BIT(n)])
+            {
+               il_TermCount--;
+               gcdCount++;
+               iv_CullenTerms[BIT(n)] = false;
+            }
+
+            if (iv_WoodallTerms[BIT(n)])
+            {
+               il_TermCount--;
+               gcdCount++;
+               iv_WoodallTerms[BIT(n)] = false;
+            }
+            
+            n += roots[idx];
+         }
       }
 
-      if (ib_Cullen)
-      {
-         il_TermCount++;
-         iv_CullenTerms[BIT(n)] = true;
-      }
-
-      if (ib_Woodall)
-      {
-         il_TermCount++;
-         iv_WoodallTerms[BIT(n)] = true;
-      }
+      if (gcdCount > 0)
+         WriteToConsole(COT_OTHER, "%d terms removed because gcd(b,n) > 1", gcdCount);
    }
+   else
+   {
+      for (n=ii_MinN; n<=ii_MaxN; n++)
+      {
+         // If n and b are both odd, then both n*b^n+1 and n*b^n-1 are even
+         // so we don't need to add them
+         if (n & 1 && ii_Base & 1)
+         {
+            if (ib_Cullen) evenCount++;
+            if (ib_Woodall) evenCount++;
+            continue;
+         }
 
-   if (evenCount > 0)
-      WriteToConsole(COT_OTHER, "%d terms removed because the term is even", evenCount);
+         if (ib_Cullen)
+         {
+            il_TermCount++;
+            iv_CullenTerms[BIT(n)] = true;
+         }
+
+         if (ib_Woodall)
+         {
+            il_TermCount++;
+            iv_WoodallTerms[BIT(n)] = true;
+         }
+      }
+
+      if (evenCount > 0)
+         WriteToConsole(COT_OTHER, "%d terms removed because the term is even", evenCount);
+   }
 }
 
 void  CullenWoodallApp::EliminateGfnAndMersenneTerms(void)
@@ -600,7 +716,7 @@ bool  CullenWoodallApp::CheckAlgebraicFactor(uint32_t n, int32_t c, const char *
 // Build a one dimensional array containing the values for n that don't have
 // a factor.  The 0 at the end indicates that they are no more terms.  This
 // array will have n in descending order.
-uint32_t  CullenWoodallApp::GetTerms(uint32_t *terms, uint32_t maxTermsInGroup, uint32_t groupSize)
+uint32_t  CullenWoodallApp::GetTerms(uint32_t *terms, bool ascendingN, uint32_t maxTermsInGroup, uint32_t groupSize)
 {
    uint32_t index = 0, bit;
    uint32_t groupCount = 0;
@@ -608,26 +724,54 @@ uint32_t  CullenWoodallApp::GetTerms(uint32_t *terms, uint32_t maxTermsInGroup, 
    
    ip_FactorAppLock->Lock();
 
-   for (n=ii_MaxN; n>=ii_MinN; n--)
+   if (ascendingN)
    {
-      // If the group is full, then start another group
-      if (termsInGroup > maxTermsInGroup)
+      for (n=ii_MinN; n<=ii_MaxN; n++)
       {
-         // Indicate that there are no more terms for this group
-         terms[index] = 0;
-         groupCount++;
-         
-         index = groupSize * groupCount;
-         termsInGroup = 0;
-      }
+         // If the group is full, then start another group
+         if (termsInGroup > maxTermsInGroup)
+         {
+            // Indicate that there are no more terms for this group
+            terms[index] = 0;
+            groupCount++;
+            
+            index = groupSize * groupCount;
+            termsInGroup = 0;
+         }
 
-      bit = BIT(n);
-      
-      if (iv_CullenTerms[bit] || iv_WoodallTerms[bit])
+         bit = BIT(n);
+         
+         if (iv_CullenTerms[bit] || iv_WoodallTerms[bit])
+         {
+            terms[index] = n;
+            index++;
+            termsInGroup++;
+         }
+      }
+   }
+   else
+   {
+      for (n=ii_MaxN; n>=ii_MinN; n--)
       {
-         terms[index] = n;
-         index++;
-         termsInGroup++;
+         // If the group is full, then start another group
+         if (termsInGroup > maxTermsInGroup)
+         {
+            // Indicate that there are no more terms for this group
+            terms[index] = 0;
+            groupCount++;
+            
+            index = groupSize * groupCount;
+            termsInGroup = 0;
+         }
+
+         bit = BIT(n);
+         
+         if (iv_CullenTerms[bit] || iv_WoodallTerms[bit])
+         {
+            terms[index] = n;
+            index++;
+            termsInGroup++;
+         }
       }
    }
    
@@ -650,25 +794,33 @@ bool CullenWoodallApp::ReportFactor(uint64_t theFactor, uint32_t n, int32_t c)
    ip_FactorAppLock->Lock();
 
    bit = BIT(n);
-   
-   if (ib_Cullen && c == +1 && iv_CullenTerms[bit])
+      
+   if (ib_Cullen && c > 0 && iv_CullenTerms[bit])
    {
       iv_CullenTerms[bit] = false;
       il_TermCount--;
       il_FactorCount++;
       removedTerm = true;
-      LogFactor(theFactor, "%u*%u^%u+1", n, ii_Base, n);
+      
+      if (ib_Dual)
+         LogFactor(theFactor, "%u^%u%+d", ii_Base, n, c);
+      else
+         LogFactor(theFactor, "%u*%u^%u+1", n, ii_Base, n);
 
       VerifyFactor(theFactor, n, c);
    }
    
-   if (ib_Woodall && c == -1 && iv_WoodallTerms[bit])
+   if (ib_Woodall && c < 0 && iv_WoodallTerms[bit])
    {
       iv_WoodallTerms[bit] = false;
       il_TermCount--;
       il_FactorCount++;
       removedTerm = true;
-      LogFactor(theFactor, "%u*%u^%u-1", n, ii_Base, n);
+      
+      if (ib_Dual)
+         LogFactor(theFactor, "%u^%u%+d", ii_Base, n, c);
+      else
+         LogFactor(theFactor, "%u*%u^%u-1", n, ii_Base, n);
 
       VerifyFactor(theFactor, n, c);
    }
@@ -686,18 +838,42 @@ void  CullenWoodallApp::VerifyFactor(uint64_t theFactor, uint32_t n, int32_t c)
    MpArith  mp(theFactor);
    MpRes    res = mp.pow(mp.nToRes(ii_Base), n);
 
-   res = mp.mul(res, mp.nToRes(n));
-   
-   rem = mp.resToN(res);
+   if (ib_Dual)
+   {
+      int64_t temp = c;
       
-   if (c == -1)
-      isValid = (rem == +1);
+      rem = mp.resToN(res);
       
-   if (c == +1)
-      isValid = (rem == theFactor-1);
+      // This will only iterate more than once when theFactor < n
+      while (temp < 0)
+         temp += theFactor;
       
-   if (isValid)
-      return;
-   
-   FatalError("%" PRIu64" is not a factor of %u*%u^%u%+d", theFactor, n, ii_Base, n, c);
+      while (temp > (int64_t) theFactor)
+         temp -= theFactor;
+      
+      rem += temp;
+
+      if (rem >= theFactor)
+         rem -= theFactor;
+
+	   if (rem != 0)
+         FatalError("%" PRIu64" is not a factor of %u^%u%+d", theFactor, ii_Base, n, c);
+   }
+   else
+   {
+      res = mp.mul(res, mp.nToRes(n));
+      
+      rem = mp.resToN(res);
+         
+      if (c == -1)
+         isValid = (rem == +1);
+         
+      if (c == +1)
+         isValid = (rem == theFactor-1);
+      
+      if (isValid)
+         return;
+      
+      FatalError("%" PRIu64" is not a factor of %u*%u^%u%+d", theFactor, n, ii_Base, n, c);
+   }
 }
