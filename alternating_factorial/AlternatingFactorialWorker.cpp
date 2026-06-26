@@ -9,9 +9,7 @@
 #include <cinttypes>
 #include "AlternatingFactorialWorker.h"
 
-extern "C" {
-   int afsieve(const uint32_t nmax, const uint64_t *P);
-}
+#include "../core/MpArithVector.h"
 
 AlternatingFactorialWorker::AlternatingFactorialWorker(uint32_t myId, App *theApp) : Worker(myId, theApp)
 {
@@ -28,7 +26,7 @@ void  AlternatingFactorialWorker::CleanUp(void)
 void  AlternatingFactorialWorker::TestMegaPrimeChunk(void)
 {
    uint64_t  ps[4], maxPrime = ip_App->GetMaxPrime();
-   uint32_t  gotFactor, maxN = ip_AlternatingFactorialApp->GetMaxN();
+   uint32_t  maxN = ip_AlternatingFactorialApp->GetMaxN();
       
    for (uint32_t pIdx=0; pIdx<ii_PrimesInList; pIdx+=4)
    {
@@ -36,15 +34,27 @@ void  AlternatingFactorialWorker::TestMegaPrimeChunk(void)
       ps[1] = il_PrimeList[pIdx+1];
       ps[2] = il_PrimeList[pIdx+2];
       ps[3] = il_PrimeList[pIdx+3];
-            
-      gotFactor = afsieve(maxN, ps);
 
-      if (gotFactor)
-      {
-         ExtractFactors(ps[0]);
-         ExtractFactors(ps[1]);
-         ExtractFactors(ps[2]);
-         ExtractFactors(ps[3]);
+      MpArithVec mp(ps);
+
+      const MpResVec pOne = mp.one();
+
+      MpResVec resN = pOne;
+      MpResVec resFn = pOne;
+      MpResVec resAfn = pOne;
+      
+      for (uint32_t n=2; n<=maxN; n++)
+      {        
+         resN = mp.add(resN, pOne);
+
+         resFn = mp.mul(resFn, resN);
+         
+         if (resFn[0] == resAfn[0]) ip_AlternatingFactorialApp->ReportFactor(ps[0], n);
+         if (resFn[1] == resAfn[1]) ip_AlternatingFactorialApp->ReportFactor(ps[1], n);
+         if (resFn[2] == resAfn[2]) ip_AlternatingFactorialApp->ReportFactor(ps[2], n);
+         if (resFn[3] == resAfn[3]) ip_AlternatingFactorialApp->ReportFactor(ps[3], n);
+      
+         resAfn = mp.sub(resFn, resAfn);
       }
       
       SetLargestPrimeTested(ps[3], 4);
@@ -57,50 +67,4 @@ void  AlternatingFactorialWorker::TestMegaPrimeChunk(void)
 void  AlternatingFactorialWorker::TestMiniPrimeChunk(uint64_t *miniPrimeChunk)
 {
    FatalError("AlternatingFactorialWorker::TestMiniPrimeChunk not implemented");
-}
-
-void  AlternatingFactorialWorker::ExtractFactors(uint64_t p)
-{
-   // Note that p is limited to 2^52, so we are not using extended precision
-   // in this function.
-
-   // We know that a factor was found, but the call to AlternatingFactorial
-   // doesn't tell us the term or the p for it, so we will use
-   // the long way to find it.
-   double   inverse, qd;
-   uint32_t n;
-
-   int64_t  up = p;
-   int64_t  q, rem;
-   int64_t  nm1term;
-   
-   inverse = 1.0 / p;
-   nm1term = 1;
-   rem = 1;
-   
-   for (n=2; n<=ip_AlternatingFactorialApp->GetMaxN(); n++)
-   {
-      qd = ((double) rem * (double) n);
-
-      q = (int64_t) (qd * inverse);
-
-      rem = (rem*n) - p*q;
-
-      if (rem < 0)
-         rem += p;
-      else if (rem >= up)
-         rem -= p;
-      
-      // rem = n! % p
-      // nm1term = af(n-1) % p
-      if (rem == nm1term)
-         ip_AlternatingFactorialApp->ReportFactor(p, n);
-
-      // Set nm1term to af(n) % p
-      if (rem > nm1term)
-         nm1term = rem - nm1term;
-      else
-         nm1term = (rem + p - nm1term);
-      
-   }
 }

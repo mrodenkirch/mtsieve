@@ -134,7 +134,7 @@ PRIMESIEVE_OBJS=primesieve/src/Erat.o primesieve/src/EratBig.o primesieve/src/Er
    primesieve/src/IteratorHelper.o primesieve/src/LookupTables.o primesieve/src/popcount.o primesieve/src/nthPrime.o primesieve/src/CountPrintPrimes.o \
    primesieve/src/ParallelSieve.o primesieve/src/RiemannR.o primesieve/src/iterator.o primesieve/src/api.o primesieve/src/SievingPrimes.o
 
-AF_OBJS=alternating_factorial/AlternatingFactorialApp_cpu.o alternating_factorial/AlternatingFactorialWorker_cpu.o alternating_factorial/afsieve.o
+AF_OBJS=alternating_factorial/AlternatingFactorialApp_cpu.o alternating_factorial/AlternatingFactorialWorker_cpu.o
 CC_OBJS=cunningham_chain/CunninghamChainApp.o cunningham_chain/CunninghamChainWorker.o
 CK_OBJS=carol_kynea/CarolKyneaApp.o carol_kynea/CarolKyneaWorker.o
 DMD_OBJS=dm_divisor/DMDivisorApp.o dm_divisor/DMDivisorWorker.o
@@ -161,7 +161,7 @@ SR2_OBJS=sierpinski_riesel/SierpinskiRieselApp_cpu.o sierpinski_riesel/Algebraic
    sierpinski_riesel/CisOneWithMultipleSequencesHelper_cpu.o sierpinski_riesel/CisOneWithMultipleSequencesWorker_cpu.o
 XYYX_OBJS=xyyx/XYYXApp_cpu.o xyyx/XYYXWorker_cpu.o xyyx/XYYXSparseWorker_cpu.o
 
-AF_OPENCL_OBJS=alternating_factorial/AlternatingFactorialApp_opencl.o alternating_factorial/AlternatingFactorialWorker_opencl.o alternating_factorial/afsieve.o alternating_factorial/AlternatingFactorialGpuWorker_opencl.o
+AF_OPENCL_OBJS=alternating_factorial/AlternatingFactorialApp_opencl.o alternating_factorial/AlternatingFactorialWorker_opencl.o alternating_factorial/AlternatingFactorialGpuWorker_opencl.o
 CK_OPENCL_OBJS=carol_kynea/CarolKyneaApp_opencl.o carol_kynea/CarolKyneaWorker_opencl.o carol_kynea/CarolKyneaGpuWorker_opencl.o
 DM_OPENCL_OBJS=dm_divisor/DMDivisorApp_opencl.o dm_divisor/DMDivisorWorker_opencl.o dm_divisor/DMDivisorGpuWorker_opencl.o
 GCW_OPENCL_OBJS=cullen_woodall/CullenWoodallApp_opencl.o cullen_woodall/CullenWoodallWorker_opencl.o cullen_woodall/CullenWoodallGpuWorker_opencl.o

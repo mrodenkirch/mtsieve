@@ -118,7 +118,7 @@ parse_t AlternatingFactorialApp::ParseOption(int opt, char *arg, const char *sou
 void AlternatingFactorialApp::ValidateOptions(void)
 {
    if (is_OutputTermsFileName.length() == 0)
-      is_OutputTermsFileName = "af.terms";
+      is_OutputTermsFileName = "af.pfgw";
 
    if (is_InputTermsFileName.length() > 0)
    {
