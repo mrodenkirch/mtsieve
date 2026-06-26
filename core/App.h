@@ -76,10 +76,16 @@ public:
    uint32_t          GetGpuWorkerCount(void) { return ii_GpuWorkerCount; };
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   uint32_t          GetGpuPrimesPerWorker(void) { return ii_GpuWorkGroupSize * ii_GpuWorkGroups; };
+   void              SetPrimesVectorSize(uint8_t primeVectorSize) { ii_PrimeVectorSize = primeVectorSize; };
    uint32_t          GetGpuWorkGroups(void) { return ii_GpuWorkGroups; };
    uint32_t          GetGpuWorkGroupSize(void) { return ii_GpuWorkGroupSize; };
    void              SetGpuWorkGroupSize(uint32_t gpuWorkGroupSize) { ii_GpuWorkGroupSize = gpuWorkGroupSize; };
+
+   // The is computed by multiplying the following three values:
+   //    elements per work group                --> this is specific to the GPU and cannot be overridden
+   //    number of work groups                  --> this defaults, but can be overridden with -g
+   //    vector size of thePrimes in the kernel --> this is specific to the kernel with ulong = 1, ulong2 = 2, ulong4 = 4, etc.
+   uint32_t          GetGpuPrimesPerWorker(void) { return ii_PrimeVectorSize * ii_GpuWorkGroupSize * ii_GpuWorkGroups; };
       
    GpuDevice        *GetGpuDevice(void) { return ip_GpuDevice; }
    uint64_t          GetMinGpuPrime(void) { return il_MinGpuPrime; };
@@ -173,6 +179,7 @@ protected:
    uint32_t          ii_CpuWorkSize;
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
+   uint8_t           ii_PrimeVectorSize;
    uint32_t          ii_GpuWorkGroupSize;
    uint32_t          ii_GpuWorkGroups;
 #endif

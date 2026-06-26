@@ -37,12 +37,15 @@ AlternatingFactorialGpuWorker::AlternatingFactorialGpuWorker(uint32_t myId, App 
 
    ip_AlternatingFactorialApp->SetGpuWorkGroupSize(ip_Kernel->GetWorkGroupSize());
    
+      // The list of primes is treated an a vector of 4 elements.
+   ip_AlternatingFactorialApp->SetPrimesVectorSize(4);
+   
    ii_PrimesInList = ip_AlternatingFactorialApp->GetGpuPrimesPerWorker();
    
    il_PrimeList = (uint64_t *) ip_Kernel->AddCpuArgument("primes", sizeof(uint64_t), ii_PrimesInList);
-   ii_Parameters = (uint32_t *) ip_Kernel->AddCpuArgument("parameters", sizeof(uint32_t), 4);
    il_FactorialResiduals = (uint64_t *) ip_Kernel->AddSharedArgument("factorialResiduals", sizeof(uint64_t), ii_PrimesInList);
    il_AltFactorialResiduals = (uint64_t *) ip_Kernel->AddSharedArgument("altFactorialResiduals", sizeof(uint64_t), ii_PrimesInList);
+   ii_Parameters = (uint32_t *) ip_Kernel->AddCpuArgument("parameters", sizeof(uint32_t), 4);
    ii_FactorCount = (uint32_t *) ip_Kernel->AddSharedArgument("factorCount", sizeof(uint32_t), 1);
    il_FactorList = (uint64_t *) ip_Kernel->AddGpuArgument("factorList", sizeof(uint64_t), 2*ii_MaxGpuFactors);
 
@@ -66,7 +69,7 @@ void  AlternatingFactorialGpuWorker::TestMegaPrimeChunk(void)
    {      
       ii_FactorCount[0] = 0;
       
-      ip_Kernel->Execute(ii_PrimesInList);
+      ip_Kernel->Execute(ip_AlternatingFactorialApp->GetGpuWorkGroupSize() * ip_AlternatingFactorialApp->GetGpuWorkGroups());
 
       for (uint32_t ii=0; ii<ii_FactorCount[0]; ii++)
       {

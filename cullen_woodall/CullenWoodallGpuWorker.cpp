@@ -53,6 +53,9 @@ CullenWoodallGpuWorker::CullenWoodallGpuWorker(uint32_t myId, App *theApp) : Wor
 
    ip_CullenWoodallApp->SetGpuWorkGroupSize(ip_Kernel->GetWorkGroupSize());
    
+   // The list of primes is treated an a vector of 4 elements.
+   ip_CullenWoodallApp->SetPrimesVectorSize(4);
+
    ii_PrimesInList = ip_CullenWoodallApp->GetGpuPrimesPerWorker();
 
    // Add space for a few extra terms to guarantee that the last term in the group is 0.
@@ -61,7 +64,7 @@ CullenWoodallGpuWorker::CullenWoodallGpuWorker(uint32_t myId, App *theApp) : Wor
    il_PrimeList = (uint64_t *) ip_Kernel->AddCpuArgument("primes", sizeof(uint64_t), ii_PrimesInList);
    ii_KernelTerms = (uint32_t *) ip_Kernel->AddCpuArgument("terms", sizeof(uint32_t), ii_GroupSize);
    ii_FactorCount = (uint32_t *) ip_Kernel->AddSharedArgument("factorCount", sizeof(uint32_t), 1);
-   il_FactorList = (int64_t *) ip_Kernel->AddGpuArgument("factorList", sizeof(uint64_t), 4*ii_MaxGpuFactors);
+   il_FactorList = (int64_t *) ip_Kernel->AddGpuArgument("factorList", 4 * sizeof(uint64_t), ii_MaxGpuFactors);
 
    ip_Kernel->PrintStatistics(0);
    
@@ -101,7 +104,7 @@ void  CullenWoodallGpuWorker::TestMegaPrimeChunk(void)
       
       memcpy(ii_KernelTerms, &ii_Terms[idx], ii_GroupSize * sizeof(uint32_t));
 
-      ip_Kernel->Execute(ii_PrimesInList);
+      ip_Kernel->Execute(ip_CullenWoodallApp->GetGpuWorkGroupSize() * ip_CullenWoodallApp->GetGpuWorkGroups());
 
       for (uint32_t ii=0; ii<ii_FactorCount[0]; ii++)
       {  

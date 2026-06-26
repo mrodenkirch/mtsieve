@@ -22,7 +22,7 @@
 #endif
 
 #define APP_NAME        "afsieve"
-#define APP_VERSION     "1.2"
+#define APP_VERSION     "1.2.1"
 
 #define BIT(n)          ((n) - ii_MinN)
 
@@ -38,6 +38,7 @@ AlternatingFactorialApp::AlternatingFactorialApp() : FactorApp()
    SetBanner(APP_NAME " v" APP_VERSION ", a program to find factors of alternating factorials");
    SetLogFileName("afsieve.log");
 
+   SetAppMinPrime(3);
    ii_MinN = 2;
    ii_MaxN = 0;
    
@@ -48,8 +49,8 @@ AlternatingFactorialApp::AlternatingFactorialApp() : FactorApp()
    ii_CpuWorkSize = 10000;
 
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   ii_MaxGpuSteps = 100000;
-   ii_MaxGpuFactors = GetGpuWorkGroups() * 10;
+   ii_MaxGpuSteps = 1000000;
+   ii_MaxGpuFactors = 10000;
 #endif
 }
 
@@ -106,7 +107,7 @@ parse_t AlternatingFactorialApp::ParseOption(int opt, char *arg, const char *sou
          break;
 
       case 'M':
-         status = Parser::Parse(arg, 10, 1000000, ii_MaxGpuFactors);
+         status = Parser::Parse(arg, 10, 100000000, ii_MaxGpuFactors);
          break;
 #endif
    }
@@ -310,15 +311,18 @@ void  AlternatingFactorialApp::VerifyFactor(uint64_t theFactor, uint32_t term)
    MpRes    mpFn = mp.one();
    MpRes    mpAfn = mp.one();
    
-   for (uint32_t n=1; n<term; n++)
-   {
-      mpN = mp.add(mpN, mp.one());
-      
+   mpN = mp.add(mpN, mp.one());
+   
+   // The first computed term is 2!-af(1) with af(1) = 1
+   for (uint32_t n=2; n<=term; n++)
+   {      
       // Compute n!
       mpFn = mp.mul(mpFn, mpN);
 
       // Compute n! - af(n-1)!      
       mpAfn = mp.sub(mpFn, mpAfn);
+      
+      mpN = mp.add(mpN, mp.one());
    }
 
    uint64_t rem = mp.resToN(mpAfn);

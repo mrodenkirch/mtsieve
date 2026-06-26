@@ -87,11 +87,13 @@ App::App(void)
 #if defined(USE_OPENCL)
    ip_GpuDevice = new OpenCLDevice();
    ii_GpuWorkGroups = 8;
+   ii_PrimeVectorSize = 1;
 #endif
 
 #if  defined(USE_METAL)
    ip_GpuDevice = new MetalDevice();
    ii_GpuWorkGroups = 8;
+   ii_PrimeVectorSize = 1;
 #endif
 }
 

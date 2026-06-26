@@ -10,12 +10,14 @@
 #define MEED_METALLIB
 #endif
 
-
 #ifdef USE_METAL
 #include <metal_stdlib>
 #include <metal_atomic>
 using namespace metal;
 #endif
+
+#include "../core/invmod.gpu"
+#include "../core/mp_vector.gpu"
 
 // If we have to generate a metallib (which is only done to verify that the code below
 // compiles, then add these #defines.  If not generating a metallib, then the
@@ -30,56 +32,40 @@ using namespace metal;
 
 #if defined(USE_OPENCL)
 #pragma OPENCL EXTENSION cl_khr_int64_extended_atomics: enable
-#define MUL_HI          mul_hi
+#define MUL_HI        mul_hi
 
-void collectFactor(uint   n,
-                   int    c,
-                   ulong  p,
- volatile __global uint  *factorCount,
-          __global long4 *factors);
+#define TERMS         __global const uint *terms
+#define FACTOR_COUNT  volatile __global uint *factorCount
+#define FACTOR_LIST   __global long4 *factors
 #else
-#define MUL_HI          mulhi
+#define MUL_HI        mulhi
 
-void collectFactor(uint        n,
-                   int         c,
-                   ulong       p,
-   volatile device atomic_int *factorCount,
-            device long4      *factors);
+#define TERMS         device const uint *terms
+#define FACTOR_COUNT  volatile device atomic_int *factorCount
+#define FACTOR_LIST   device long4 *factors
 #endif
 
-void dualTest(                ulong  thePrime,                       
-              __global const  uint  *terms,
-     volatile __global        uint  *factorCount,
-              __global        long4 *factors);
+void checkForDualFactor(uint theN, ulong4 rem, ulong4 thePrime, FACTOR_COUNT, FACTOR_LIST);
+void checkForNonDualFactor(uint theN, ulong4 rem, ulong4 thePrime, FACTOR_COUNT, FACTOR_LIST);
+               
+void collectFactor(uint n, int c, ulong  p, FACTOR_COUNT, FACTOR_LIST);
 
-void nondualTest(                ulong  thePrime,                       
-                 __global const  uint  *terms,
-        volatile __global        uint  *factorCount,
-                 __global        long4 *factors);
+void dualTest(ulong4 thePrime, TERMS, FACTOR_COUNT, FACTOR_LIST);
+void nondualTest(ulong4 thePrime, TERMS, FACTOR_COUNT, FACTOR_LIST);
 				 
-ulong invmod(ulong a, ulong p);
-
-ulong mmmInvert(ulong _p);
-ulong mmmOne(ulong _p);
-ulong mmmR2(ulong _p, ulong _q, ulong _one);
-ulong mmmAdd(ulong a, ulong b, ulong _p);
-ulong mmmSub(ulong a, ulong b, ulong _p);
-ulong mmmMulmod(ulong a, ulong b, ulong _p, ulong _q);
-ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2);
-ulong mmmResToN(ulong res, ulong _p, ulong _q);
-ulong mmmPowmod(ulong resB, ulong exp, ulong _p, ulong _q, ulong _one);
+ulong4 invmod(ulong a, ulong4 p);
 
 #if defined(USE_OPENCL)
-__kernel void cw_kernel(__global const  ulong *primes,
-                        __global const  uint  *terms,
-               volatile __global        uint  *factorCount,
-                        __global        long4 *factors)
+__kernel void cw_kernel(__global const  ulong4 *primes,
+                        __global const  uint   *terms,
+               volatile __global        uint   *factorCount,
+                        __global        long4  *factors)
 #else
-kernel void cw_kernel(device const  ulong *primes,
-                      device const  uint  *terms,
-             volatile device        uint  *factorCount,
-                      device        long4 *factors,
-                                    uint    tpid [[thread_position_in_grid]])
+kernel void cw_kernel(device const  ulong4   *primes,
+                      device const  uint     *terms,
+             volatile device        uint     *factorCount,
+                      device        long4    *factors,
+                                    uint      tpid [[thread_position_in_grid]])
 #endif
 {
 #if defined(USE_OPENCL)
@@ -88,7 +74,7 @@ kernel void cw_kernel(device const  ulong *primes,
    int    gid = tpid;
 #endif
 
-   ulong thePrime = primes[gid];
+   ulong4 thePrime = primes[gid];
 
 #ifdef DUAL_SEARCH
    dualTest(thePrime, terms, factorCount, factors);
@@ -97,16 +83,13 @@ kernel void cw_kernel(device const  ulong *primes,
 #endif
 }
 
-void dualTest(                ulong  thePrime,                       
-              __global const  uint  *terms,
-     volatile __global        uint  *factorCount,
-              __global        long4 *factors)
+void dualTest(ulong4 thePrime, TERMS, FACTOR_COUNT, FACTOR_LIST)
 {
-   ulong powers[D_MAX_POWERS+1];
+   ulong4 powers[D_MAX_POWERS+1];
 
-   ulong _q = mmmInvert(thePrime);
-   ulong _one = mmmOne(thePrime);
-   ulong _r2 = mmmR2(thePrime, _q, _one);
+   ulong4 _q = mmmInvert(thePrime);
+   ulong4 _one = mmmOne(thePrime);
+   ulong4 _r2 = mmmR2(thePrime, _q, _one);
 
    uint theN = terms[0];
 
@@ -126,20 +109,12 @@ void dualTest(                ulong  thePrime,
         powers[idx] = mmmMulmod(powers[idx-1], powers[1], thePrime, _q);
    }
       
-   ulong res = mmmPowmod(powers[1], terms[0], thePrime, _q, _one);
+   ulong4 res = mmmPowmod(powers[1], terms[0], thePrime, _q, _one);
 
-   ulong rem = mmmResToN(res, thePrime, _q);
+   ulong4 rem = mmmResToN(res, thePrime, _q);
 
-#ifdef CHECK_WOODALL
-	if (rem == terms[0])
-      collectFactor(theN, -theN, thePrime, factorCount, factors);
-#endif
+   checkForDualFactor(theN, rem, thePrime, factorCount, factors);
 
-#ifdef CHECK_CULLEN
-	if (rem + terms[0] == thePrime)
-      collectFactor(theN, theN, thePrime, factorCount, factors);
-#endif
-   
    for (uint tIdx=1; ; tIdx++)
    {
       uint prevN = theN;
@@ -162,26 +137,15 @@ void dualTest(                ulong  thePrime,
 
       rem = mmmResToN(res, thePrime, _q);
 
-#ifdef CHECK_WOODALL
-      if (rem == theN)
-         collectFactor(theN, -theN, thePrime, factorCount, factors);
-#endif
-
-#ifdef CHECK_CULLEN
-      if (rem + theN == thePrime || rem + theN == 0)
-         collectFactor(theN, theN, thePrime, factorCount, factors);
-#endif
+      checkForDualFactor(theN, rem, thePrime, factorCount, factors);
    };
 }
 
-void nondualTest(                ulong  thePrime,                       
-                 __global const  uint  *terms,
-        volatile __global        uint  *factorCount,
-                 __global        long4 *factors)
+void nondualTest(ulong4 thePrime, TERMS, FACTOR_COUNT, FACTOR_LIST)
 {
-   ulong powers[D_MAX_POWERS+1];
-   ulong resC[D_MAX_POWERS+1];
-   ulong resW[D_MAX_POWERS+1];
+   ulong4 powers[D_MAX_POWERS+1];
+   ulong4 resC[D_MAX_POWERS+1];
+   ulong4 resW[D_MAX_POWERS+1];
 
    // We're trying to determine if n*b^n (mod p) = +1/-1.  This requires an two
    // operations, an exponentiation (b^n) and a multiplcation (n).  We can make a
@@ -208,31 +172,29 @@ void nondualTest(                ulong  thePrime,
    // can use mulmods instead of expmods as we iterate through n.
    //    -> +n/-n (mod p) = B^n * b^n (mod p)
 
-   ulong _q = mmmInvert(thePrime);
-   ulong _one = mmmOne(thePrime);
-   ulong _r2 = mmmR2(thePrime, _q, _one);
+   ulong4 _q = mmmInvert(thePrime);
+   ulong4 _one = mmmOne(thePrime);
+   ulong4 _r2 = mmmR2(thePrime, _q, _one);
 
    // compute the inverse of b (mod p)
-   ulong inverse = invmod(BASE, thePrime);
+   ulong4 inverse;
+   inverse.x = = invmod(BASE, thePrime.x);
+   inverse.y = = invmod(BASE, thePrime.y);
+   inverse.z = = invmod(BASE, thePrime.z);
+   inverse.w = = invmod(BASE, thePrime.w);
 
    uint theN = terms[0];
 
-   ulong resI = mmmNToRes(inverse, thePrime, _q, _r2);
-   ulong rem = mmmPowmod(resI, theN, thePrime, _q, _one);
+   ulong4 resI = mmmNToRes(inverse, thePrime, _q, _r2);
+   ulong4 rem = mmmPowmod(resI, theN, thePrime, _q, _one);
 
+   ulong4 woodall = mmmNToRes(theN, thePrime, _q, _r2); 
+   
 #ifdef CHECK_CULLEN
-   ulong cullen  = mmmNToRes(thePrime - theN, thePrime, _q, _r2);
-      
-   if (rem == cullen)
-      collectFactor(theN, +1, thePrime, factorCount, factors);
+   ulong4 cullen = mmmSub(thePrime, woodall, thePrime);
 #endif
 
-#ifdef CHECK_WOODALL
-   ulong woodall = mmmNToRes(theN, thePrime, _q, _r2);
-
-   if (rem == woodall)
-      collectFactor(theN, -1, thePrime, factorCount, factors);
-#endif
+   checkForNonDualFactor(theN, rem, thePrime, cullen, woodall, factorCount, factors);
 
    powers[1] = mmmNToRes(BASE, thePrime, _q, _r2);
    powers[2] = mmmMulmod(powers[1], powers[1], thePrime, _q);
@@ -303,129 +265,58 @@ void nondualTest(                ulong  thePrime,
       // If (1/b)^n (mod p) == n then we have a Woodall factor.
       // If (1/b)^n (mod p) == thePrime - n then we have a Cullen factor.
 
-#ifdef CHECK_CULLEN
-      if (rem == cullen)
-         collectFactor(theN, +1, thePrime, factorCount, factors);
-#endif
-
-#ifdef CHECK_WOODALL
-      if (rem == woodall)
-         collectFactor(theN, -1, thePrime, factorCount, factors);
-#endif
+      checkForNonDualFactor(theN, rem, thePrime, cullen, woodall, factorCount, factors);
 
       prevN = theN;
       termIndex++;
    };
 }
 
-ulong mmmInvert(ulong _p)
+void checkForDualFactor(uint theN,
+                        ulong4 rem,
+                        ulong4 thePrime,
+      volatile __global uint  *factorCount,
+               __global long4 *factors)
 {
-   ulong p_inv = 1;
-   ulong prev = 0;
-
-   while (p_inv != prev)
-   {
-      prev = p_inv;
-      p_inv *= (2 - _p * p_inv);
-   }
-
-   return p_inv;
-}
-
-// Compute the residual of 1 (mod p)
-ulong mmmOne(ulong _p)
-{
-   return ((-_p) % _p);
-}
-
-// Compute the residual of 2^64 (mod p)
-ulong mmmR2(ulong _p, ulong _q, ulong _one)
-{
-	ulong t = mmmAdd(_one, _one, _p);
-   
-   t = mmmAdd(t, t, _p);   // 4
-	for (size_t i=0; i<5; i++)
-      t = mmmMulmod(t, t, _p, _q);   // 4^{2^5} = 2^64
-      
-	return t;
-}
-
-ulong mmmAdd(ulong a, ulong b, ulong _p)
-{
-   ulong c = (a >= _p - b) ? _p : 0;
-   return a + b - c;
-}
-
-ulong mmmSub(ulong a, ulong b, ulong _p)
-{
-   ulong c = (a < b) ? _p : 0;
-   return a - b + c;
-}
-
-// Compute the residual of n (mod p)
-ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2)
-{
-   return mmmMulmod(n, _r2, _p, _q);
-}
-
-// Convert a residual back to n
-ulong mmmResToN(ulong res, ulong _p, ulong _q)
-{
-   return mmmMulmod(res, 1, _p, _q);
-}
-
-// Compute the residual of b ^ n (mod p)
-ulong mmmPowmod(ulong resB, ulong exp, ulong _p, ulong _q, ulong _one)
-{
-   ulong x = resB;
-   ulong y = _one;
-
-   while (true)
-   {
-      if (exp & 1)
-         y = mmmMulmod(x, y, _p, _q);
-
-      exp >>= 1;
-
-      if (!exp)
-         return y;
-
-      x = mmmMulmod(x, x, _p, _q);
-   }
-
-   // Should never get here
-   return 0;
-}
-
-ulong mmmMulmod(ulong a, ulong b, ulong _p, ulong _q)
-{
-   ulong lo = a * b;
-   ulong hi = MUL_HI(a, b);
-   
-   ulong m = lo * _q;
-   
-   ulong hi2 = MUL_HI(m, _p);
-   long r = (long) hi - (long) hi2;
-
-   if (r < 0)
-      return (ulong) (r + _p);
-      
-   return (ulong) r;
-}
-
-#if defined(USE_OPENCL)
-void collectFactor(uint   n,
-                   int    c,
-                   ulong  p,
- volatile __global uint  *factorCount,
-          __global long4 *factors)
-#else
-void collectFactor(uint        n,
-                   int         c,
-                   ulong       p,
-   volatile device atomic_int *factorCount,
-            device long4      *factors)
+#ifdef CHECK_CULLEN
+	if (rem.x + theN == thePrime.x) collectFactor(theN, theN, thePrime.x, factorCount, factors);
+	if (rem.y + theN == thePrime.y) collectFactor(theN, theN, thePrime.y, factorCount, factors);
+	if (rem.z + theN == thePrime.z) collectFactor(theN, theN, thePrime.z, factorCount, factors);
+	if (rem.w + theN == thePrime.w) collectFactor(theN, theN, thePrime.w, factorCount, factors);
 #endif
+
+#ifdef CHECK_WOODALL
+	if (rem.x == theN) collectFactor(theN, -theN, thePrime.x, factorCount, factors);
+	if (rem.y == theN) collectFactor(theN, -theN, thePrime.y, factorCount, factors);
+	if (rem.z == theN) collectFactor(theN, -theN, thePrime.z, factorCount, factors);
+	if (rem.w == theN) collectFactor(theN, -theN, thePrime.w, factorCount, factors);
+#endif
+}
+
+void checkForNonDualFactor(uint   theN,
+                           ulong4 rem,
+                           ulong4 thePrime,
+                           ulong4 cullen,
+                           ulong4 woodall,
+         volatile __global uint  *factorCount,
+                  __global long4 *factors)
+{
+#ifdef CHECK_CULLEN
+   if (rem.x == cullen.x) collectFactor(theN, +1, thePrime.x, factorCount, factors);
+   if (rem.y == cullen.y) collectFactor(theN, +1, thePrime.y, factorCount, factors);
+   if (rem.z == cullen.z) collectFactor(theN, +1, thePrime.z, factorCount, factors);
+   if (rem.w == cullen.w) collectFactor(theN, +1, thePrime.w, factorCount, factors);
+#endif
+
+#ifdef CHECK_WOODALL
+   if (rem.x == woodall.x) collectFactor(theN, -1, thePrime.x, factorCount, factors);
+   if (rem.y == woodall.y) collectFactor(theN, -1, thePrime.y, factorCount, factors);
+   if (rem.z == woodall.z) collectFactor(theN, -1, thePrime.z, factorCount, factors);
+   if (rem.w == woodall.w) collectFactor(theN, -1, thePrime.w, factorCount, factors);
+#endif
+}
+
+void collectFactor(uint n, int c, ulong  p, FACTOR_COUNT, FACTOR_LIST)
 {      
 #if defined(USE_OPENCL)
    int old = atomic_inc(factorCount);
@@ -440,57 +331,4 @@ void collectFactor(uint        n,
    factors[old].x = n;
    factors[old].y = c;
    factors[old].z = p;
-}
-
-ulong  invmod(ulong a, ulong p)
-{
-   ulong ps1, ps2, q, r, t, dividend, divisor;
-   uint parity;
-
-   if (a < 3)
-      return (a < 2) ? a : (p+1)/2;
-
-   q = p / a;
-   r = p % a;
-
-   dividend = a;
-   divisor = r;
-   ps1 = q;
-   ps2 = 1;
-   parity = 0;
-
-   while (divisor > 1)
-   {
-      r = dividend - divisor;
-      t = r - divisor;
-      if (r >= divisor) {
-         q += ps1; r = t; t -= divisor;
-         if (r >= divisor) {
-            q += ps1; r = t; t -= divisor;
-            if (r >= divisor) {
-               q += ps1; r = t; t -= divisor;
-               if (r >= divisor) {
-                  q += ps1; r = t; t -= divisor;
-                  if (r >= divisor) {
-                     q += ps1; r = t; t -= divisor;
-                     if (r >= divisor) {
-                        q += ps1; r = t; t -= divisor;
-                        if (r >= divisor) {
-                           q += ps1; r = t; t -= divisor;
-                           if (r >= divisor) {
-                              q += ps1; r = t;
-                              if (r >= divisor) {
-                                 q = dividend / divisor;
-                                 r = dividend % divisor;
-                                 q *= ps1;
-                              } } } } } } } } }
-      q += ps2;
-      parity = ~parity;
-      dividend = divisor;
-      divisor = r;
-      ps2 = ps1;
-      ps1 = q;
-   }
-
-   return (parity) ? ps1 : p - ps1;
 }

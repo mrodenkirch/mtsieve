@@ -25,7 +25,7 @@
 #define APP_NAME        "mfsieve"
 #endif
 
-#define APP_VERSION     "2.2.1"
+#define APP_VERSION     "2.2.2"
 
 #define BIT(n)          ((n) - ii_MinN)
 
@@ -52,7 +52,7 @@ MultiFactorialApp::MultiFactorialApp() : FactorApp()
    SetAppMaxPrime(PMAX_MAX_62BIT);
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   ii_MaxGpuSteps = 100000;
+   ii_MaxGpuSteps = 1000000;
    ii_MaxGpuFactors = 10;
 #endif
 }

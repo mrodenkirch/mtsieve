@@ -52,6 +52,9 @@ MultiFactorialGpuWorker::MultiFactorialGpuWorker(uint32_t myId, App *theApp) : W
 
    ip_MultiFactorialApp->SetGpuWorkGroupSize(ip_Kernel->GetWorkGroupSize());
    
+      // The list of primes is treated an a vector of 4 elements.
+   ip_MultiFactorialApp->SetPrimesVectorSize(4);
+   
    ii_PrimesInList = ip_MultiFactorialApp->GetGpuPrimesPerWorker();
    
    il_PrimeList = (uint64_t *) ip_Kernel->AddCpuArgument("primes", sizeof(uint64_t), ii_PrimesInList);
@@ -128,7 +131,7 @@ void  MultiFactorialGpuWorker::TestMegaPrimeChunk(void)
 
          ii_FactorCount[0] = 0;
         
-         ip_Kernel->Execute(ii_PrimesInList);
+         ip_Kernel->Execute(ip_MultiFactorialApp->GetGpuWorkGroupSize() * ip_MultiFactorialApp->GetGpuWorkGroups());
 
          for (ii=0; ii<ii_FactorCount[0]; ii++)
          {  

@@ -13,7 +13,6 @@
 #define MEED_METALLIB
 #endif
 
-
 #ifdef USE_METAL
 #include <metal_stdlib>
 #include <metal_atomic>
@@ -34,56 +33,50 @@ using namespace metal;
 #pragma OPENCL EXTENSION cl_khr_int64_extended_atomics: enable
 #define MUL_HI          mul_hi
 
-ulong computeFirstTerm(__global const  ulong  *bases,
-                       __global const  uint   *powers,
-                                       uint    tIdx,
-                                       ulong   thePrime,
-                                       ulong   _q,
-                                       ulong   _r2);
-
-void collectFactor(uint  n,
-                   int   c,
-                   ulong p,
- volatile __global uint  *factorCount,
-          __global long4 *factors);
-
+#define GLOBAL_CONST  __global const
+#define FACTOR_COUNT  volatile __global uint *factorCount
+#define FACTOR_LIST   __global long4 *factors
 #else
 #define MUL_HI          mulhi
 
-ulong computeFirstTerm(device const  ulong  *bases,
-                       device const  uint   *powers,
-                                     uint    tIdx,
-                                     ulong   thePrime,
-                                     ulong   _q,
-                                     ulong   _r2);
-
-void collectFactor(int         n,
-                   int         c,
-                   ulong       p,
-   volatile device atomic_int *factorCount,
-            device long4      *factors);
+#define GLOBAL_CONST  device const
+#define FACTOR_COUNT  volatile device atomic_int *factorCount
+#define FACTOR_LIST   device long4 *factors
 #endif
 
-ulong mmmInvert(ulong _p);
-ulong mmmOne(ulong _p);
-ulong mmmR2(ulong _p, ulong _q, ulong _one);
-ulong mmmAdd(ulong a, ulong b, ulong _p);
-ulong mmmSub(ulong a, ulong b, ulong _p);
-ulong mmmMulmod(ulong a, ulong b, ulong _p, ulong _q);
-ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2);
-ulong mmmPowmod(ulong resbase, ulong exp, ulong _p, ulong _q, ulong _one);
+ulong4 computeFirstTerm(GLOBAL_CONST  ulong  *bases,
+                        GLOBAL_CONST  uint   *powers,
+                                      uint    tIdx,
+                                      ulong4  thePrime,
+                                      ulong4  _q,
+                                      ulong4  _r2);
+
+void checkForFactor(uint n, ulong4 rem, ulong4 thePrime, ulong4 pOne, ulong4 mOne, FACTOR_COUNT, FACTOR_LIST);
+void collectFactor(uint n, int c,  ulong p, FACTOR_COUNT, FACTOR_LIST);
+
+
+ulong4 mmmInvert(ulong4 _p);
+ulong4 mmmOne(ulong4 _p);
+ulong4 mmmR2(ulong4 _p, ulong4 _q, ulong4 _one);
+ulong4 mmmAdd(ulong4 a, ulong4 b, ulong4 _p);
+ulong4 mmmSub(ulong4 a, ulong4 b, ulong4 _p);
+ulong4 mmmMulmod(ulong4 a, ulong4 b, ulong4 _p, ulong4 _q);
+ulong4 mmmNToRes(ulong n, ulong4 _p, ulong4 _q, ulong4 _r2);
+ulong4 mmmResToN(ulong4 res, ulong4 _p, ulong4 _q);
+ulong4 mmmPowmod(ulong4 resB, ulong exp, ulong4 _p, ulong4 _q, ulong4 _one);
+
 
 #if defined(USE_OPENCL)
-__kernel void mf_kernel(__global const  ulong  *primes,
-                        __global        ulong  *rems,
+__kernel void mf_kernel(__global const  ulong4 *primes,
+                        __global        ulong4 *rems,
                         __global const  ulong  *bases,
                         __global const  uint   *powers,
                         __global const  uint   *params,
                volatile __global        uint   *factorCount,
                         __global        long4  *factors)
 #else
-kernel void mf_kernel(device const  ulong  *primes,
-                      device        ulong  *rems,
+kernel void mf_kernel(device const  ulong4 *primes,
+                      device        ulong4 *rems,
                       device const  ulong  *bases,
                       device const  uint   *powers,
                       device const  uint   *params,
@@ -98,7 +91,7 @@ kernel void mf_kernel(device const  ulong  *primes,
    int    gid = tpid;
 #endif
 
-   ulong  thePrime = primes[gid];
+   ulong4 thePrime = primes[gid];
    
    int    idx = 0;
    int    maxNFirstLoop = D_MIN_N - D_MULTIFACTORIAL;
@@ -108,14 +101,14 @@ kernel void mf_kernel(device const  ulong  *primes,
    uint   n = params[2];
    uint   maxN = params[3];
 
-   if (thePrime == 0) return;
+   if (thePrime.x == 0) return;
 
-   ulong _q = mmmInvert(thePrime);
-   ulong pOne = mmmOne(thePrime);
-   ulong mOne = mmmSub(0, pOne, thePrime);
-   ulong _r2 = mmmR2(thePrime, _q, pOne);
+   ulong4 _q = mmmInvert(thePrime);
+   ulong4 pOne = mmmOne(thePrime);
+   ulong4 mOne = mmmSub(0, pOne, thePrime);
+   ulong4 _r2 = mmmR2(thePrime, _q, pOne);
 
-   ulong resAdd, resN, resRem;
+   ulong4 resAdd, resN, resRem;
    
    if (firstCall == 1)
    {
@@ -141,37 +134,24 @@ kernel void mf_kernel(device const  ulong  *primes,
       resN = mmmAdd(resN, resAdd, thePrime);
       resRem = mmmMulmod(resRem, resN, thePrime, _q);
 
-      if (resRem == pOne)
-         collectFactor(n, -1, thePrime, factorCount, factors);
-         
-      if (resRem == mOne)
-         collectFactor(n, +1, thePrime, factorCount, factors);
+      checkForFactor(n, resRem, thePrime, pOne, mOne, factorCount, factors);
    }
 
    // We will recalculate resN on the next call so that.
    rems[gid] = resRem;
 }
 
-#if defined(USE_OPENCL)
-ulong computeFirstTerm(__global const  ulong  *bases,
-                       __global const  uint   *powers,
-                                       uint    tIdx,
-                                       ulong   thePrime,
-                                       ulong   _q,
-                                       ulong   _r2)
-#else
-ulong computeFirstTerm(device const  ulong  *bases,
-                       device const  uint   *powers,
-                                     uint    tIdx,
-                                     ulong   thePrime,
-                                     ulong   _q,
-                                     ulong   _r2)
-#endif
+ulong4 computeFirstTerm(GLOBAL_CONST  ulong  *bases,
+                        GLOBAL_CONST  uint   *powers,
+                                      uint    tIdx,
+                                      ulong4  thePrime,
+                                      ulong4  _q,
+                                      ulong4  _r2)
 {
-   ulong pOne = mmmOne(thePrime);
-   ulong resBase;
-   ulong resTemp;
-   ulong resRem = pOne;
+   ulong4 pOne = mmmOne(thePrime);
+   ulong4 resBase;
+   ulong4 resTemp;
+   ulong4 resRem = pOne;
       
    uint  power = 0;
    
@@ -211,109 +191,20 @@ ulong computeFirstTerm(device const  ulong  *bases,
    return resRem;
 }
 
-ulong mmmInvert(ulong _p)
+void checkForFactor(uint n, ulong4 rem, ulong4 thePrime, ulong4 pOne, ulong4 mOne, FACTOR_COUNT, FACTOR_LIST)
 {
-   ulong p_inv = 1;
-   ulong prev = 0;
-   
-   while (p_inv != prev)
-   {
-      prev = p_inv;
-      p_inv *= (2 - _p * p_inv);
-   }
-   
-   return p_inv;
+   if (rem.x == pOne.x) collectFactor(n, -1, thePrime.x, factorCount, factors);
+   if (rem.y == pOne.y) collectFactor(n, -1, thePrime.y, factorCount, factors);
+   if (rem.z == pOne.z) collectFactor(n, -1, thePrime.z, factorCount, factors);
+   if (rem.w == pOne.w) collectFactor(n, -1, thePrime.w, factorCount, factors);
+         
+   if (rem.x == mOne.x) collectFactor(n, +1, thePrime.x, factorCount, factors);
+   if (rem.y == mOne.y) collectFactor(n, +1, thePrime.y, factorCount, factors);
+   if (rem.z == mOne.z) collectFactor(n, +1, thePrime.z, factorCount, factors);
+   if (rem.w == mOne.w) collectFactor(n, +1, thePrime.w, factorCount, factors);
 }
 
-// Compute the residual of 1 (mod p)
-ulong mmmOne(ulong _p)
-{
-   return ((-_p) % _p);
-}
-
-// Compute the residual of 2^64 (mod p)
-ulong mmmR2(ulong _p, ulong _q, ulong _one)
-{
-	ulong t = mmmAdd(_one, _one, _p);
-   
-   t = mmmAdd(t, t, _p);   // 4
-	for (size_t i=0; i<5; i++)
-      t = mmmMulmod(t, t, _p, _q);   // 4^{2^5} = 2^64
-      
-	return t;
-}
-
-ulong mmmAdd(ulong a, ulong b, ulong _p)
-{
-   ulong c = (a >= _p - b) ? _p : 0;
-   return a + b - c;
-}
-
-ulong mmmSub(ulong a, ulong b, ulong _p)
-{
-   ulong c = (a < b) ? _p : 0;
-   return a - b + c;
-}
-
-// Compute the residual of n (mod p)
-ulong mmmNToRes(ulong n, ulong _p, ulong _q, ulong _r2)
-{
-   return mmmMulmod(n, _r2, _p, _q);
-}
-
-ulong mmmMulmod(ulong a, ulong b, ulong _p, ulong _q)
-{
-   ulong lo = a * b;
-   ulong hi = MUL_HI(a, b);
-   
-   ulong m = lo * _q;
-   
-   ulong hi2 = MUL_HI(m, _p);
-   long r = (long) hi - (long) hi2;
-
-   if (r < 0)
-      return (ulong) (r + _p);
-      
-   return (ulong) r;
-}
-
-// Compute the residual of b ^ n (mod p)
-ulong   mmmPowmod(ulong resbase, ulong exp, ulong _p, ulong _q, ulong _one)
-{
-   ulong x = resbase;
-   ulong y = _one;
-   
-   while (true)
-   {
-      if (exp & 1)
-         y = mmmMulmod(x, y, _p, _q);
-
-      exp >>= 1;
-
-      if (!exp)
-         return y;
-
-      x = mmmMulmod(x, x, _p, _q);
-   }
-
-   // Should never get here
-   return 0;
-}
-
-#if defined(USE_OPENCL)
-void collectFactor(uint  n,
-                   int   c,
-                   ulong p,
- volatile __global uint  *factorCount,
-          __global long4 *factors)
-#else
-void collectFactor(int         n,
-                   int         c,
-                   ulong       p,
-   volatile device atomic_int *factorCount,
-            device long4      *factors)
-#endif
-
+void collectFactor(uint n, int c,  ulong p, FACTOR_COUNT, FACTOR_LIST)
 {
    if (n < D_MIN_N)
       return;
@@ -334,4 +225,137 @@ void collectFactor(int         n,
    factors[old].x = n;
    factors[old].y = c;
    factors[old].z = p;
+}
+
+// These methods are copied across a number of kernels within programs built upon the framework.
+ulong4 mmmInvert(ulong4 _p)
+{
+   ulong4 p_inv = (ulong4) (1, 1, 1, 1);
+   ulong4 prev = (ulong4) (0, 0, 0, 0);
+
+   while (p_inv.x != prev.x)
+   {
+      prev.x = p_inv.x;
+      p_inv.x *= (2 - _p.x * p_inv.x);
+   }
+
+   while (p_inv.y != prev.y)
+   {
+      prev.y = p_inv.y;
+      p_inv.y *= (2 - _p.y * p_inv.y);
+   }
+
+   while (p_inv.z != prev.z)
+   {
+      prev.z = p_inv.z;
+      p_inv.z *= (2 - _p.z * p_inv.z);
+   }
+
+   while (p_inv.w != prev.w)
+   {
+      prev.w = p_inv.w;
+      p_inv.w *= (2 - _p.w * p_inv.w);
+   }
+
+   return p_inv;
+}
+
+// Compute the residual of 1 (mod p)
+ulong4 mmmOne(ulong4 _p)
+{
+   ulong4 _one;
+   
+   _one.x = (-_p.x) % _p.x;
+   _one.y = (-_p.y) % _p.y;
+   _one.z = (-_p.z) % _p.z;
+   _one.w = (-_p.w) % _p.w;
+   
+   return _one;
+}
+
+// Compute the residual of 2^64 (mod p)
+ulong4 mmmR2(ulong4 _p, ulong4 _q, ulong4 _one)
+{
+	ulong4 t = mmmAdd(_one, _one, _p);
+   
+   t = mmmAdd(t, t, _p);   // 4
+
+	for (size_t i=0; i<5; i++)
+      t = mmmMulmod(t, t, _p, _q);   // 4^{2^5} = 2^64
+      
+	return t;
+}
+
+ulong4 mmmAdd(ulong4 a, ulong4 b, ulong4 _p)
+{
+   ulong4 c;
+   
+   // p must be < 2^63, a must be < p, and b must be < p to avoid overflows.
+   c.x = (a.x >= _p.x - b.x) ? (a.x + b.x - _p.x) : (a.x + b.x);
+   c.y = (a.y >= _p.y - b.y) ? (a.y + b.y - _p.y) : (a.y + b.y);
+   c.z = (a.z >= _p.z - b.z) ? (a.z + b.z - _p.z) : (a.z + b.z);
+   c.w = (a.w >= _p.w - b.w) ? (a.w + b.w - _p.w) : (a.w + b.w);
+   
+   return c;
+}
+
+ulong4 mmmSub(ulong4 a, ulong4 b, ulong4 _p)
+{
+   ulong4 c;
+   
+   // p must be < 2^63, a must be < p, and b must be < p to avoid overflows.
+   c.x = (a.x < b.x) ? (_p.x + a.x - b.x) : (a.x - b.x);
+   c.y = (a.y < b.y) ? (_p.y + a.y - b.y) : (a.y - b.y);
+   c.z = (a.z < b.z) ? (_p.z + a.z - b.z) : (a.z - b.z);
+   c.w = (a.w < b.w) ? (_p.w + a.w - b.w) : (a.w - b.w);
+   
+   return c;
+}
+
+// Compute the residual of n (mod p)
+ulong4 mmmNToRes(ulong n, ulong4 _p, ulong4 _q, ulong4 _r2)
+{
+   ulong4 n4 = (ulong4) (n, n, n, n);
+   
+   return mmmMulmod(n, _r2, _p, _q);
+}
+
+// Convert a residual back to n
+ulong4 mmmResToN(ulong4 res, ulong4 _p, ulong4 _q)
+{
+   return mmmMulmod(res, 1, _p, _q);
+}
+
+// Compute the residual of b ^ n (mod p)
+ulong4 mmmPowmod(ulong4 resB, ulong exp, ulong4 _p, ulong4 _q, ulong4 _one)
+{
+   ulong4 x = resB;
+   ulong4 y = _one;
+
+   while (true)
+   {
+      if (exp & 1)
+         y = mmmMulmod(x, y, _p, _q);
+
+      exp >>= 1;
+
+      if (!exp)
+         return y;
+
+      x = mmmMulmod(x, x, _p, _q);
+   }
+
+   // Should never get here
+   return (ulong4) (0, 0, 0, 0);
+}
+
+ulong4 mmmMulmod(ulong4 a, ulong4 b, ulong4 _p, ulong4 _q)
+{
+   ulong4 lo = a * b;
+   ulong4 m = lo * _q;
+   
+   ulong4 hi1 = MUL_HI(a, b);   
+   ulong4 hi2 = MUL_HI(m, _p);
+   
+   return mmmSub(hi1, hi2, _p);
 }
