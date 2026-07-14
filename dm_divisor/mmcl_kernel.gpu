@@ -1,0 +1,7374 @@
+// ---------------------------------------------------------------------------
+//
+// MMCL : openCl kernel to search for factors of double-Mersenne numbers
+//
+// ---------------------------------------------------------------------------
+
+// scratch : huge temp buffer
+// len_scratch : length of temp buffer required by this instance (a little bit oversized, better follows cache line boundaries
+// p mersenne prime exponent 521, 607, 1279 .....
+
+// tmp_in and tmp_out are buffer containing vectors for these numbers
+// - two (M_LENGTH)
+// - b (K_LENGTH)
+// - a status
+// - a foolmark 0xc0c0c0c0 on input and 0xa5a5a5a5 on output
+//
+// This kernel checks 2^(2^p) - 2 == 0 mod ((b+1)<<p) - 0 and set the status accordingly
+
+#if !defined(USE_OPENCL) && !defined(USE_METAL)
+#define MEED_METALLIB
+#endif
+
+#if defined(USE_OPENCL)
+#define MUL_HI          mul_hi
+#else
+#include <metal_stdlib>
+#include <metal_atomic>
+using namespace metal;
+#define MUL_HI          mulhi
+#endif
+
+#define mul_lo(u, v) (u * v)
+
+#if VECTOR_LENGTH == 16
+
+typedef uint16 v32_t;
+#define mmclv_isless(t0, t1) convert_uint16((t0) < (t1))
+#define mmclv_isgreater(t0, t1) convert_uint16((t0) > (t1))
+
+#elif VECTOR_LENGTH == 8
+
+typedef uint8 v32_t;
+#define mmclv_isless(t0, t1) convert_uint8((t0) < (t1))
+#define mmclv_isgreater(t0, t1) convert_uint8((t0) > (t1))
+
+#elif VECTOR_LENGTH == 4
+
+typedef uint4 v32_t;
+#define mmclv_isless(t0, t1) convert_uint4((t0) < (t1))
+#define mmclv_isgreater(t0, t1) convert_uint4((t0) > (t1))
+
+#elif VECTOR_LENGTH == 2
+
+typedef uint2 v32_t;
+#define mmclv_isless(t0, t1) convert_uint2((t0) < (t1))
+#define mmclv_isgreater(t0, t1) convert_uint2((t0) > (t1))
+
+#elif VECTOR_LENGTH == 1
+
+typedef uint v32_t;
+#define mmclv_isless(t0, t1) ((t0) < (t1) ? (uint)(-1) : 0)
+#define mmclv_isgreater(t0, t1) ((t0) > (t1) ? (uint)(-1) : 0)
+
+#else
+#error "invalid VECTOR_LENGTH value (compiler command line)"
+#endif
+
+#define MMCL_ZERO ((v32_t)(0))
+#define MMCL_MINUS_ONE ((v32_t)((uint)(-1)))
+#define MMCL_PLUS_ONE ((v32_t)((uint)(1)))
+#define MMCL_MARK ((v32_t)((uint)(0xaa55aa55)))
+
+#define THRESHOLD_K2 15
+#define THRESHOLD_K3 27
+#define THRESHOLD_K4 40
+#define THRESHOLD_K6 54
+
+struct mmclv_t
+{
+    __global v32_t *t0; // at least modulus length + k length
+    __global v32_t *t1; // at least 2 * modulus length
+    __global v32_t *t2; // at least modulus length + 2 * k length + 3
+    __global v32_t *t3; // at least modulus length
+    __global v32_t *t4; // at least modulus length
+    __global v32_t *b;
+    uint len_b;
+    uint s; // shift (bits)
+};
+
+static void mmclv_cset(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a);
+static void mmclv_cset_stride(__global uint *r, uint len_r, __global uint *a, uint len_a);
+static void mmclv_mul_a2(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b);
+static void mmclv_mul_a3(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b);
+static void mmclv_mul_ab(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b);
+static void mmclv_square_any(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a);
+static void mmclv_square(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a);
+static void mmclv_shift_left(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, uint n);
+static void mmclv_shift_right(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, uint n);
+static void mmclv_truncate(__global v32_t *r, uint *len_r, uint n);
+static void mmclv_add(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b);
+static void mmclv_add_1(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a);
+static void mmclv_sub(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b);
+static void mmclv_modulus_subtract(uint len_t0, __global v32_t *two, struct mmclv_t *p);
+static void mmclv_fold(uint *len_t, struct mmclv_t *p);
+static void mmclv_k2square(uint *len_t1, uint len_t0, struct mmclv_t *p);
+static void mmclv_k4square(uint *len_t1, uint len_t0, struct mmclv_t *p);
+static void mmclv_k3square(uint *len_t1, uint len_t0, struct mmclv_t *p);
+static void mmclv_exponentiate(__global v32_t *tmp, uint len_tmp, __global v32_t *two, __global v32_t *b);
+static void mmclv_square_0x09(__global v32_t *r, __global v32_t *a);
+static void mmclv_square_0x0a(__global v32_t *r, __global v32_t *a);
+static void mmclv_square_0x0b(__global v32_t *r, __global v32_t *a);
+static void mmclv_square_0x0c(__global v32_t *r, __global v32_t *a);
+static void mmclv_square_0x12(__global v32_t *r, __global v32_t *a);
+static void mmclv_square_0x13(__global v32_t *r, __global v32_t *a);
+
+// make sure the last limb is not zero
+inline static void mmclv_trim(__global v32_t *r, uint *len_r)
+{
+    uint i = *len_r;
+    while (i > 0 && all(r[i - 1] == MMCL_ZERO))
+    {
+        i--;
+    }
+    *len_r = i;
+}
+
+inline static void mmclv_mul(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b)
+{
+    if (len_a > len_b)
+    {
+        if (len_b == 3)
+        {
+            mmclv_mul_a3(r, len_r, a, len_a, b);
+        }
+        else if (len_b == 2)
+        {
+            mmclv_mul_a2(r, len_r, a, len_a, b);
+        }
+        else
+        {
+            mmclv_mul_ab(r, len_r, a, len_a, b, len_b);
+        }
+    }
+    else
+    {
+        if (len_a == 3)
+        {
+            mmclv_mul_a3(r, len_r, b, len_b, a);
+        }
+        else if (len_a == 2)
+        {
+            mmclv_mul_a2(r, len_r, b, len_b, a);
+        }
+        else
+        {
+            mmclv_mul_ab(r, len_r, b, len_b, a, len_a);
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+//
+// Squaring and Reduction
+//
+// t = (t * t) % m
+//
+// input t <= 2m
+// output t <= 2m
+//
+// counting memory reads for Karatsuba thresholds
+//
+// solve     3/8*n^2 + 4*n <= 1/2*n^2   gives n >= 32
+//
+// solve     9/16*n^2 + 10*n <= 1/2*n^2   gives n >= 64
+//
+// Assuming the hw executes pipelined/outoforder, the count of dependent carries is more precise
+//
+// ------------------------------------------------------------------
+
+inline static void mmclv_modsquare(uint *len_t, struct mmclv_t *p)
+{
+    uint len = *len_t;
+
+    if (len < THRESHOLD_K2)
+    {
+        // square
+        mmclv_square(p->t1, len_t, p->t0, len); // tmp = t * t with O(n^2 / 2) complexity O(0.50 n^2)
+    }
+    else if (len < THRESHOLD_K3)
+    {
+        mmclv_k2square(len_t, len, p); // tmp = t * t karatsuba way with O(3 * n^2 / 8) = O(0.37 n^2)
+    }
+    else if (len < THRESHOLD_K4)
+    {
+        mmclv_k3square(len_t, len, p); // tmp = t * t karatsuba way with O(6 * n^2 / 18) = O(0.33 n^2)
+    }
+    else
+    {
+        mmclv_k4square(len_t, len, p); // tmp = t * t karatsuba way with O(9 * n^2 / 32) = O(0.28 n^2)
+    }
+
+    // reduce with special modulus (generalized mersenne number q = (b+1)*2^s - b)
+    mmclv_fold(len_t, p); // t = tmp % q with O
+}
+
+#if defined(USE_OPENCL)
+__kernel void mmcl_kernel(__global v32_t *tmp_in, __global v32_t *tmp_out, __global v32_t *scratch)
+#else
+kernel void mmcl_kernel(device v32_t *tmp_in,
+                        device v32_t *tmp_out,
+                        device v32_t *scratch,
+                               uint   tpid [[thread_position_in_grid]])
+#endif
+{
+    uint idx = get_global_id(0);
+
+    tmp_in += idx * (M_LENGTH + K_LENGTH + 2);
+    tmp_out += idx * (M_LENGTH + K_LENGTH + 2);
+    scratch += idx * SCRATCH_LENGTH;
+
+    // store the status after the residue
+    mmclv_exponentiate(scratch, SCRATCH_LENGTH, tmp_in, tmp_in + M_LENGTH);
+
+    //  copy the residue, set the status 0 if residue == 0
+    v32_t result = MMCL_ZERO;
+    for (uint i = 0; i < M_LENGTH; i++)
+    {
+       v32_t t = scratch[i];
+       tmp_out[i] = t;
+       result |= t;
+    }
+    for (uint i = 0; i < K_LENGTH; i++)
+    {
+       tmp_out[M_LENGTH + i] = tmp_in[M_LENGTH + i];
+    }
+    // result = 0 if factor is found
+    tmp_out[M_LENGTH + K_LENGTH] = result;
+
+    // add a marker for sanity checks
+    tmp_out[M_LENGTH + K_LENGTH + 1] = MMCL_MARK;
+}
+
+// r : pointer on result
+// a : pointer on operand
+static void mmclv_cset(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a)
+{
+    for (uint i = 0; i < len_a; i++)
+    {
+        r[i] = a[i];
+    }
+    *len_r = len_a;
+}
+
+static void mmclv_cset_stride(__global uint *r, uint len_r, __global uint *a, uint len_a)
+{
+    uint i, j;
+
+    i = 0;
+    j = 0;
+    while (i < len_a)
+    {
+        r[j] = a[j];
+        i += 1;
+        j += VECTOR_LENGTH;
+    }
+    while (i < len_r)
+    {
+        r[j] = 0;
+        i += 1;
+        j += VECTOR_LENGTH;
+    }
+}
+
+//
+// r : pointer on result   (a * b)
+// a : pointer on first operand
+// b : pointer on second operand
+//
+// Note : result should not overlap with input vectors
+//
+// requires len_a * len_b multiplications
+//
+// simplified implementation assumes len_a >= 3 and len_b == 3
+// simplified implementation assumes len_a >= 2 and len_b == 2
+//
+
+static void mmclv_mul_a2(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b)
+{
+    v32_t b0, b1, a0, a1, t;
+    v32_t cc0, cc1, cc2, cc3;
+    uint k;
+
+    // printf("MUL %d %d -> %d\n", len_a, 2, len_a + 2);
+
+    // len_a = 7,  len_b = 3,  21 multiplications
+    // a[0]*b[0]
+    // a[1]*b[0] + a[0]*b[1]
+    // a[2]*b[0] + a[1]*b[1]
+    // a[3]*b[0] + a[2]*b[1]
+    // a[4]*b[0] + a[3]*b[1]
+    // a[5]*b[0] + a[4]*b[1]
+    // a[6]*b[0] + a[5]*b[1]
+    //             a[6]*b[1]
+
+    k = 0;
+    b0 = b[0];
+    a0 = a[0];
+    r[k++] = a0 * b0;
+    b1 = b[1];
+    cc0 = mul_hi(a0, b0);
+    cc1 = MMCL_ZERO;
+
+    for (uint i = 1; i < len_a; i++)
+    {
+        a1 = a[i];
+        t = a0 * b1;
+        cc0 += t;
+        cc1 = MMCL_ZERO - mmclv_isless(cc0, t);
+        cc2 = mul_hi(a0, b1);
+
+        t = a1 * b0;
+        cc0 += t;
+        cc1 -= mmclv_isless(cc0, t);
+        t = mul_hi(a1, b0);
+        cc2 += t;
+        cc3 = MMCL_ZERO - mmclv_isless(cc2, t);
+
+        a0 = a1;
+        r[k++] = cc0;
+        cc0 = cc1 + cc2;
+        cc1 = cc3 - mmclv_isless(cc0, cc2);
+    }
+    t = a0 * b1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc2 = mul_hi(a0, b1);
+    r[k++] = cc0;
+    r[k++] = cc1 + cc2;
+    *len_r = k;
+    mmclv_trim(r, len_r);
+}
+
+static void mmclv_mul_a3(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b)
+{
+    v32_t b0, b1, b2, a0, a1, a2, t;
+    v32_t cc0, cc1, cc2, cc3;
+    uint k;
+
+    // printf("MUL %d %d -> %d\n", len_a, 3, len_a + 3);
+
+    // len_a = 7,  len_b = 3,  21 multiplications
+    // a[0]*b[0]
+    // a[1]*b[0] + a[0]*b[1]
+    // a[2]*b[0] + a[1]*b[1] + a[0]*b[2]
+    // a[3]*b[0] + a[2]*b[1] + a[1]*b[2]
+    // a[4]*b[0] + a[3]*b[1] + a[2]*b[2]
+    // a[5]*b[0] + a[4]*b[1] + a[3]*b[2]
+    // a[6]*b[0] + a[5]*b[1] + a[4]*b[2]
+    //             a[6]*b[1] + a[5]*b[2]
+    //                       + a[6]*b[2]
+
+    k = 0;
+    b0 = b[0];
+    a0 = a[0];
+    r[k++] = a0 * b0;
+    b1 = b[1];
+    a1 = a[1];
+    cc0 = mul_hi(a0, b0);
+
+    t = a0 * b1;
+    cc0 += t;
+    cc1 = MMCL_ZERO - mmclv_isless(cc0, t);
+    cc2 = mul_hi(a0, b1);
+    b2 = b[2];
+
+    t = a1 * b0;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    t = mul_hi(a1, b0);
+    cc2 += t;
+    cc3 = MMCL_ZERO - mmclv_isless(cc2, t);
+
+    r[k++] = cc0;
+    cc0 = cc1 + cc2;
+    cc1 = cc3 - mmclv_isless(cc0, cc2);
+
+    for (uint i = 2; i < len_a; i++)
+    {
+        a2 = a[i];
+        t = a0 * b2;
+        cc0 += t;
+        cc1 -= mmclv_isless(cc0, t);
+        cc2 = mul_hi(a0, b2);
+
+        t = a1 * b1;
+        cc0 += t;
+        cc1 -= mmclv_isless(cc0, t);
+        t = mul_hi(a1, b1);
+        cc2 += t;
+        cc3 = MMCL_ZERO - mmclv_isless(cc2, t);
+
+        t = a2 * b0;
+        cc0 += t;
+        cc1 -= mmclv_isless(cc0, t);
+        t = mul_hi(a2, b0);
+        cc2 += t;
+        cc3 -= mmclv_isless(cc2, t);
+
+        a0 = a1;
+        a1 = a2;
+        r[k++] = cc0;
+        cc0 = cc1 + cc2;
+        cc1 = cc3 - mmclv_isless(cc0, cc2);
+    }
+    t = a0 * b2;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc2 = mul_hi(a0, b2);
+
+    t = a1 * b1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    t = mul_hi(a1, b1);
+    cc2 += t;
+    cc3 = MMCL_ZERO - mmclv_isless(cc2, t);
+
+    a0 = a1;
+    a1 = a2;
+    r[k++] = cc0;
+    cc0 = cc1 + cc2;
+    cc1 = cc3 - mmclv_isless(cc0, cc2);
+
+    t = a0 * b2;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc2 = mul_hi(a0, b2);
+    r[k++] = cc0;
+    r[k++] = cc1 + cc2;
+    *len_r = k;
+    mmclv_trim(r, len_r);
+}
+
+static void mmclv_mul_ab(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b)
+{
+    v32_t cc0, cc1, cc2, cc3;
+    v32_t t, ta, tb;
+    v32_t zero = MMCL_ZERO;
+    uint h, i, j, k;
+
+    // printf("MUL %d %d -> %d\n", len_a, len_b, len_a + len_b);
+
+    // len_a = 7,  len_b = 3,  21 multiplications
+    // a[0]*b[0]
+    // a[0]*b[1] + a[1]*b[0]
+    // a[0]*b[2] + a[1]*b[1] + a[2]*b[0]
+    // a[1]*b[2] + a[2]*b[1] + a[3]*b[0]
+    // a[2]*b[2] + a[3]*b[1] + a[4]*b[0]
+    // a[3]*b[2] + a[4]*b[1] + a[5]*b[0]
+    // a[4]*b[2] + a[5]*b[1] + a[6]*b[0]
+    // a[5]*b[2] + a[6]*b[1]
+    // a[6]*b[2]
+
+    if (len_a == 0 || len_b == 0)
+    {
+        *len_r = 0;
+        return;
+    }
+    if (len_a + len_b == 2)
+    {
+        ta = a[0];
+        tb = b[0];
+        r[0] = ta * tb;
+        r[1] = mul_hi(ta, tb);
+        *len_r = 2;
+        mmclv_trim(r, len_r);
+        return;
+    }
+
+    k = 0;
+    cc0 = zero;
+    cc1 = zero;
+    cc2 = zero;
+    cc3 = zero;
+
+    while (1)
+    {
+        // compute the number of multiplications to run
+        if (k < len_b)
+        {
+            j = k;
+            h = j + 1;
+        }
+        else
+        {
+            j = len_b - 1;
+            if (k < len_a)
+            {
+                h = len_b;
+            }
+            else
+            {
+                if (k >= len_a + len_b - 1)
+                {
+                    // end of multiplication
+                    break;
+                }
+                h = j - (k - len_a);
+            }
+        }
+        // first multiplication will be r[k] += a[i]*b[j]
+        i = k - j;
+
+        // critical loop
+        while (h--)
+        {
+            ta = a[i++];
+            tb = b[j--];
+            t = ta * tb;
+            cc0 += t;
+            cc1 -= mmclv_isless(cc0, t);
+            t = mul_hi(ta, tb);
+            cc2 += t;
+            cc3 -= mmclv_isless(cc2, t);
+        }
+
+        // write loop result
+        r[k++] = cc0;
+        // handle the carries
+        cc0 = cc2 + cc1;
+        cc1 = cc3 - mmclv_isless(cc0, cc2);
+        cc2 = zero;
+        cc3 = zero;
+    }
+    // last carries
+    r[k++] = cc0;
+    *len_r = k;
+    mmclv_trim(r, len_r);
+}
+
+//
+// r : pointer on result   (a * a)
+// a : pointer on first operand
+//
+// Note : result should not overlap with input vectors
+//
+// requires (len_a + 1) * len_a / 2 multiplications
+//
+// implementation Comba style
+//
+static void mmclv_square_any(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a)
+{
+    v32_t cc0, cc1, cc2, cc3;
+    v32_t ss0, ss1, ss2, ss3;
+    v32_t t, ta, tb;
+    uint i, j, k;
+
+    // printf("SQUARE %d %d -> %d\n", len_a, len_a, len_a + len_a);
+
+    // len_a = 5
+    // 2 * (0) + a[0]*a[0]
+    // 2 * (a[0]*a[1])
+    // 2 * (a[0]*a[2]) + a[1]*a[1]
+    // 2 * (a[0]*a[3] + a[1]*a[2])
+    // 2 * (a[0]*a[4] + a[1]*a[3]) + a[2]*a[2]
+    // 2 * (a[1]*a[4] + a[2]*a[3])
+    // 2 * (a[2]*a[4]) + a[3]*a[3]
+    // 2 * (a[3]*a[4])
+    // 2 * (0) + a[4]*a[4]
+
+    if (len_a < 2)
+    {
+        if (len_a == 0)
+        {
+            *len_r = 0;
+        }
+        else
+        {
+            ta = a[0];
+            r[0] = ta * ta;
+            r[1] = mul_hi(ta, ta);
+            *len_r = 2;
+        }
+        return;
+    }
+
+    k = 0;
+    // first diagonal term
+    ta = a[0];
+    r[k++] = ta * ta;
+    cc0 = mul_hi(ta, ta);
+    cc1 = MMCL_ZERO;
+    cc2 = MMCL_ZERO;
+    cc3 = MMCL_ZERO;
+
+    while (k < 2 * len_a - 2)
+    {
+        j = k > len_a - 1 ? len_a - 1 : k;
+        i = k - j;
+        // add crossterms
+        ta = a[i++];
+        tb = a[j--];
+        ss0 = ta * tb;
+        ss1 = MMCL_ZERO;
+        ss2 = mul_hi(ta, tb);
+        ss3 = MMCL_ZERO;
+        while (i < j) // critical loop
+        {
+            ta = a[i++];
+            tb = a[j--];
+            t = ta * tb;
+            ss0 += t;
+            ss1 -= mmclv_isless(ss0, t);
+            t = mul_hi(ta, tb);
+            ss2 += t;
+            ss3 -= mmclv_isless(ss2, t);
+        }
+#if 1
+        ta = rotate(ss0, MMCL_PLUS_ONE) & MMCL_PLUS_ONE;
+        tb = rotate(ss2, MMCL_PLUS_ONE) & MMCL_PLUS_ONE;
+        ss0 <<= 1;
+        ss1 <<= 1;
+        ss2 <<= 1;
+        ss3 <<= 1;
+        ss1 += ta;
+        ss3 += tb;
+#else
+        cc0 += ss0;
+        cc1 += ss1;
+        cc1 -= mmclv_isless(cc0, ss0);
+        cc2 += ss2;
+        cc3 += ss3;
+        cc3 -= mmclv_isless(cc2, ss2);
+#endif
+        // add diagonal and carries from previous round
+        cc0 += ss0;
+        cc1 += ss1;
+        cc1 -= mmclv_isless(cc0, ss0);
+        cc2 += ss2;
+        cc3 += ss3;
+        cc3 -= mmclv_isless(cc2, ss2);
+        if (i == j)
+        {
+            ta = a[i];
+            t = ta * ta;
+            cc0 += t;
+            cc1 -= mmclv_isless(cc0, t);
+            t = mul_hi(ta, ta);
+            cc2 += t;
+            cc3 -= mmclv_isless(cc2, t);
+        }
+        // write result
+        r[k++] = cc0;
+        // shift carries for next round
+        cc0 = cc2 + cc1;
+        cc1 = cc3;
+        cc3 = MMCL_ZERO;
+        cc1 -= mmclv_isless(cc0, cc2);
+        cc2 = MMCL_ZERO;
+    }
+    // last diagonal term
+    ta = a[len_a - 1];
+    t = ta * ta;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    r[k++] = cc0;
+    t = mul_hi(ta, ta);
+    cc2 += t;
+    cc2 += cc1;
+    r[k++] = cc2;
+    // length
+    *len_r = k;
+    mmclv_trim(r, len_r);
+}
+
+static void mmclv_square(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a)
+{
+    if (len_a == 9)
+    {
+        // printf("HARDCODED SQUARE 09 -> 18\n");
+        mmclv_square_0x09(r, a);
+        *len_r = 18;
+        mmclv_trim(r, len_r);
+    }
+    else if (len_a == 10)
+    {
+        // printf("HARDCODED SQUARE 10 -> 20\n");
+        mmclv_square_0x0a(r, a);
+        *len_r = 20;
+        mmclv_trim(r, len_r);
+    }
+    else if (len_a == 11)
+    {
+        // printf("HARDCODED SQUARE 11 -> 22\n");
+        mmclv_square_0x0b(r, a);
+        *len_r = 22;
+        mmclv_trim(r, len_r);
+    }
+    else if (len_a == 12)
+    {
+        // printf("HARDCODED SQUARE 12 -> 24\n");
+        mmclv_square_0x0c(r, a);
+        *len_r = 24;
+        mmclv_trim(r, len_r);
+    }
+    else if (len_a == 18)
+    {
+        // printf("HARDCODED SQUARE 18 -> 36\n");
+        mmclv_square_0x12(r, a);
+        *len_r = 36;
+        mmclv_trim(r, len_r);
+    }
+    else if (len_a == 19)
+    {
+        // printf("HARDCODED SQUARE 19 -> 38\n");
+        mmclv_square_0x13(r, a);
+        *len_r = 38;
+        mmclv_trim(r, len_r);
+    }
+    else
+    {
+        // printf("SQUARE %d %d -> %d\n", len_a, len_a, len_a + len_a);
+        mmclv_square_any(r, len_r, a, len_a);
+    }
+}
+
+// r = a << n
+static void mmclv_shift_left(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, uint n)
+{
+    uint bits = n % 32;
+    uint words = n / 32;
+    uint i, j;
+    for (j = 0; j < words; j++)
+    {
+        r[j] = 0;
+    }
+    if (bits == 0)
+    {
+        i = 0;
+        while (i < len_a)
+        {
+            r[j++] = a[i++];
+        }
+        *len_r = j;
+    }
+    else
+    {
+        v32_t w, c;
+        c = MMCL_ZERO;
+        for (i = 0; i < len_a; i++)
+        {
+            w = a[i];
+            c |= w << bits;
+            r[j++] = c;
+            c = w >> (32 - bits);
+        }
+        if (any(c != MMCL_ZERO))
+        {
+            r[j++] = c;
+        }
+        *len_r = j;
+        mmclv_trim(r, len_r);
+    }
+}
+
+// r = a >> n
+static void mmclv_shift_right(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, uint n)
+{
+    uint bits = n % 32;
+    uint words = n / 32;
+    uint i, j;
+    if (bits == 0)
+    {
+        j = 0;
+        i = words;
+        while (i < len_a)
+        {
+            r[j++] = a[i++];
+        }
+        *len_r = j;
+    }
+    else if (words < len_a)
+    {
+        v32_t w, c;
+        j = len_a - words;
+        *len_r = j;
+        c = MMCL_ZERO;
+        i = len_a;
+        while (i-- > words)
+        {
+            w = a[i];
+            c |= w >> bits;
+            r[--j] = c;
+            c = w << (32 - bits);
+        }
+    }
+    else
+    {
+        *len_r = 0;
+    }
+}
+
+// r = r % 2^n
+static void mmclv_truncate(__global v32_t *r, uint *len_r, uint n)
+{
+    uint bits = n % 32;
+    uint i = n / 32;
+    if (i < *len_r)
+    {
+        if (bits)
+        {
+            v32_t mask = MMCL_MINUS_ONE >> (32 - bits);
+            r[i++] &= mask;
+        }
+        *len_r = i;
+    }
+}
+
+// r : pointer on result (a + b)
+// a : pointer on first operand
+// b : pointer on second operand
+// input and output vectors can overlap
+static void mmclv_add(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b)
+{
+    v32_t c, t, ta, tb;
+    uint n = min(len_a, len_b);
+    uint i = 0;
+
+    t = MMCL_ZERO;
+    while (i < n)
+    {
+        ta = a[i];
+        tb = b[i];
+        t += ta;
+        c = MMCL_ZERO - mmclv_isless(t, ta);
+        t += tb;
+        c -= mmclv_isless(t, tb);
+        r[i++] = t;
+        t = c;
+    }
+    while (i < len_a)
+    {
+        ta = a[i];
+        t += ta;
+        c = MMCL_ZERO - mmclv_isless(t, ta);
+        r[i++] = t;
+        t = c;
+    }
+    while (i < len_b)
+    {
+        tb = b[i];
+        t += tb;
+        c = MMCL_ZERO - mmclv_isless(t, tb);
+        r[i++] = t;
+        t = c;
+    }
+    r[i++] = t;
+    *len_r = i;
+    mmclv_trim(r, len_r);
+}
+
+// r : pointer on result (a + 1)
+// a : pointer on first operand
+// input and output vectors can overlap
+static void mmclv_add_1(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a)
+{
+    v32_t c, t, ta;
+    uint i = 0;
+
+    t = MMCL_PLUS_ONE;
+    while (i < len_a)
+    {
+        ta = a[i];
+        t += ta;
+        c = MMCL_ZERO - mmclv_isless(t, ta);
+        r[i++] = t;
+        t = c;
+    }
+    r[i++] = t;
+    *len_r = i;
+    mmclv_trim(r, len_r);
+}
+
+// r : pointer on result (a + b)
+// a : pointer on first operand
+// b : pointer on second operand
+// input and output vectors can overlap
+//
+static void mmclv_sub(__global v32_t *r, uint *len_r, __global v32_t *a, uint len_a, __global v32_t *b, uint len_b)
+{
+    v32_t t, c, ta, tb;
+    uint n = min(len_a, len_b);
+    uint i = 0;
+
+    t = MMCL_ZERO;
+    c = MMCL_ZERO;
+    while (i < n)
+    {
+        ta = a[i];
+        tb = b[i];
+        t += ta;
+        c -= mmclv_isless(t, ta);
+        ta = t - tb;
+        c += mmclv_isgreater(ta, t);
+        r[i++] = ta;
+        t = c;
+        c = MMCL_ZERO - (c >> 31);
+    }
+    while (i < len_a)
+    {
+        ta = a[i];
+        t += ta;
+        c -= mmclv_isless(t, ta);
+        r[i++] = t;
+        t = c;
+        c = MMCL_ZERO - (c >> 31);
+    }
+    while (i < len_b)
+    {
+        tb = b[i];
+        ta = t - tb;
+        c += mmclv_isgreater(ta, t);
+        r[i++] = ta;
+        t = c;
+        c = MMCL_ZERO - (c >> 31);
+    }
+    if (all(t == MMCL_ZERO))
+    {
+        while (i > 0 && all(r[i - 1] == MMCL_ZERO))
+        {
+            i--;
+        }
+        *len_r = i;
+    }
+    else if (all(t != MMCL_ZERO))
+    {
+        while (i > 0 && all(r[i - 1] == MMCL_MINUS_ONE))
+        {
+            i--;
+        }
+        *len_r = i;
+    }
+    else
+    {
+        *len_r = i;
+    }
+}
+
+static uint mmclv_sub_stride(__global uint *r, uint *len_r, __global uint *a, uint len_a, __global uint *b, uint len_b)
+{
+    uint ta, tb;
+    long c;
+    uint n = min(len_a, len_b);
+    uint i = 0;
+    uint j = 0;
+
+    c = 0;
+    while (i < n)
+    {
+        ta = a[j];
+        tb = b[j];
+        c += ta;
+        c -= tb;
+        r[j] = (uint)c;
+        i += 1;
+        j += VECTOR_LENGTH;
+        c >>= 32;
+    }
+    while (i < len_a)
+    {
+        ta = a[j];
+        c += ta;
+        r[j] = (uint)c;
+        i += 1;
+        j += VECTOR_LENGTH;
+        c >>= 32;
+    }
+    while (i < len_b)
+    {
+        tb = b[j];
+        c -= tb;
+        r[j] = (uint)c;
+        i += 1;
+        j += VECTOR_LENGTH;
+        c >>= 32;
+    }
+    if (c == 0)
+    {
+        while (i > 0 && r[j - VECTOR_LENGTH] == 0)
+        {
+            i -= 1;
+            j -= VECTOR_LENGTH;
+        }
+        *len_r = i;
+        return 0; // no underflow
+    }
+    else
+    {
+        while (i > 0 && r[j - VECTOR_LENGTH] == (uint)(-1))
+        {
+            i -= 1;
+            j -= VECTOR_LENGTH;
+        }
+        *len_r = i;
+        return 1; // underflow
+    }
+}
+
+//
+// Reduction using repeated restoring subtractions
+//
+// t = (t-2) % m
+//
+// input t <= 2m
+// output t < m
+static void mmclv_modulus_subtract(uint len_t0, __global v32_t *two, struct mmclv_t *p)
+{
+    uint len_t1, len_t2;
+    __global v32_t *t0, *t1, *t2;
+    // carve temporary area
+    t0 = p->t0;
+    t1 = t0 + M_LENGTH + 2;
+    t2 = t1 + M_LENGTH + 2;
+
+    // compute the modulus
+    // t1 = ((b+1) << s) - b    : modulus
+    mmclv_add_1(t2, &len_t2, p->b, p->len_b);
+    mmclv_shift_left(t1, &len_t1, t2, len_t2, p->s);
+    mmclv_sub(t1, &len_t1, t1, len_t1, p->b, p->len_b);
+
+    // add m
+    mmclv_add(t0, &len_t0, t0, len_t0, t1, len_t1);
+
+    // subtract 2
+    mmclv_sub(t0, &len_t0, t0, len_t0, two, M_LENGTH);
+
+    // subtract the modulus a variable number of times cannot be done with vector operations.
+    // (striding must be done to process results separately)
+    // TODO : maybe use a validity mask ?
+    for (uint i = 0; i < VECTOR_LENGTH; i++)
+    {
+        __global uint *u0 = (__global uint *)t0;
+        __global uint *u1 = (__global uint *)t1;
+        __global uint *u2 = (__global uint *)t2;
+        __global uint *r = (__global uint *)p->t0;
+        uint len_u0 = len_t0;
+        u0 += i;
+        u1 += i;
+        u2 += i;
+        r += i;
+
+        // reduce the number to less than the modulus by repeated subtractions
+        // until underflow occurs (using restoring subtraction)
+        //
+        // u2 = u0 - u1
+        // if (!underflow, swap the buffers and iterate)
+        while (mmclv_sub_stride(u2, &len_t2, u0, len_u0, u1, len_t1) == 0)
+        {
+            __global uint *x = u0;
+            uint len_x = len_u0;
+            u0 = u2;
+            len_u0 = len_t2;
+            u2 = x;
+            len_t2 = len_x;
+        }
+        // underflow occured in buffer t2, keep the previous value from buffer t0
+        mmclv_cset_stride(r, M_LENGTH, u0, len_u0);
+    }
+}
+
+//
+// reduction
+//
+// t0 = t1 % q
+//
+// reduce with special modulus (generalized mersenne number (b+1)*2^s - b)
+//
+static void mmclv_fold(uint *len_t, struct mmclv_t *p)
+{
+    uint len_t0, len_t1, len_t2;
+    len_t1 = *len_t;
+
+    // reduce with special modulus (generalized mersenne number (b+1)*2^s - b)
+    // r = (r_lo + r_hi) * b + r_lo
+    mmclv_shift_right(p->t0, &len_t0, p->t1, len_t1, p->s);   // tmp_hi
+    mmclv_truncate(p->t1, &len_t1, p->s);                     // tmp_lo
+    mmclv_add(p->t0, &len_t0, p->t0, len_t0, p->t1, len_t1);  // tmp_lo + tmp_hi
+    mmclv_mul(p->t2, &len_t2, p->t0, len_t0, p->b, p->len_b); // (tmp_lo + tmp_hi) * b
+    mmclv_add(p->t1, &len_t1, p->t1, len_t1, p->t2, len_t2);  // (tmp_lo + tmp_hi) * b + tmp_lo
+
+    // r = (r_lo + r_hi) * b + r_lo
+    mmclv_shift_right(p->t0, &len_t0, p->t1, len_t1, p->s);   // tmp_hi
+    mmclv_truncate(p->t1, &len_t1, p->s);                     // tmp_lo
+    mmclv_add(p->t0, &len_t0, p->t0, len_t0, p->t1, len_t1);  // tmp_lo + tmp_hi
+    mmclv_mul(p->t2, &len_t2, p->t0, len_t0, p->b, p->len_b); // (tmp_lo + tmp_hi) * b
+    mmclv_add(p->t0, len_t, p->t1, len_t1, p->t2, len_t2);    // (tmp_lo + tmp_hi) * b + tmp_lo
+                                                              //
+    // remove trailing zeroes
+    mmclv_trim(p->t0, len_t);
+}
+
+// ----------------------------------------------------------------
+//
+// Squaring with Karatsuba bi-section
+//
+// lo^2 + hi^2 + (lo+hi)^2 - lo^2 - hi^2
+//
+// input
+//    p->t0
+// output
+//    p->t1
+//
+// complexity moves from (1/2 n^2) to (3/8 n^2)
+// ----------------------------------------------------------------
+
+static void mmclv_k2square(uint *len_t1, uint len_t0, struct mmclv_t *p)
+{
+    uint len_k = len_t0 >> 1;
+    uint len_lo, len_hi, len_mid;
+
+    // lo^2
+    mmclv_square(p->t1, &len_lo, p->t0, len_k); // square 1
+    while (len_lo < 2 * len_k)
+    {
+        p->t1[len_lo++] = MMCL_ZERO;
+    }
+
+    // hi^2
+    mmclv_square(p->t1 + len_lo, &len_hi, p->t0 + len_k, len_t0 - len_k); // square 2
+
+    // cross term (lo+hi)^2
+    mmclv_add(p->t0, &len_mid, p->t0, len_k, p->t0 + len_k, len_t0 - len_k);
+    mmclv_square(p->t2, &len_mid, p->t0, len_mid); // square 3
+
+    // subtract squares
+    mmclv_sub(p->t2, &len_mid, p->t2, len_mid, p->t1, len_lo);
+    mmclv_sub(p->t2, &len_mid, p->t2, len_mid, p->t1 + len_lo, len_hi);
+
+    // glue the cross term
+    mmclv_add(p->t1 + len_k, len_t1, p->t1 + len_k, len_k + len_hi, p->t2, len_mid);
+    *len_t1 += len_k;
+
+    // remove trailing zeroes
+    mmclv_trim(p->t1, len_t1);
+}
+
+// ----------------------------------------------------------------
+//
+// Squaring with Karatsuba bi-section
+//
+// lo^2 + hi^2 + (lo+hi)^2 - lo^2 - hi^2
+//
+// input
+//    p->t0
+// output
+//    p->t1
+//
+// complexity moves from (1/2 n^2) to (3/8 n^2)
+// ----------------------------------------------------------------
+
+static void mmclv_k4square(uint *len_t1, uint len_t0, struct mmclv_t *p)
+{
+    uint len_k = len_t0 >> 1;
+    uint len_lo, len_hi, len_mid;
+    struct mmclv_t temp = *p;
+
+    // lo^2
+    temp.t0 = p->t3;
+    temp.t1 = p->t1;
+    temp.t2 = p->t4;
+    for (uint i = 0; i < len_k; i++)
+    {
+        temp.t0[i] = p->t0[i];
+    }
+    mmclv_k2square(&len_lo, len_k, &temp); // square 1
+    while (len_lo < 2 * len_k)
+    {
+        p->t1[len_lo++] = MMCL_ZERO;
+    }
+
+    // hi^2
+    temp.t0 = p->t3;
+    temp.t1 = p->t1 + len_lo;
+    temp.t2 = p->t4;
+    for (uint i = 0; i < len_t0 - len_k; i++)
+    {
+        temp.t0[i] = p->t0[i + len_k];
+    }
+    mmclv_k2square(&len_hi, len_t0 - len_k, &temp); // square 2
+
+    // cross term (lo+hi)^2
+    mmclv_add(p->t0, &len_mid, p->t0, len_k, p->t0 + len_k, len_t0 - len_k);
+    temp.t0 = p->t0;
+    temp.t1 = p->t2;
+    temp.t2 = p->t4;
+    mmclv_k2square(&len_mid, len_mid, &temp); // square 3
+
+    // subtract squares
+    mmclv_sub(p->t2, &len_mid, p->t2, len_mid, p->t1, len_lo);
+    mmclv_sub(p->t2, &len_mid, p->t2, len_mid, p->t1 + len_lo, len_hi);
+
+    // glue the cross term
+    mmclv_add(p->t1 + len_k, len_t1, p->t1 + len_k, len_k + len_hi, p->t2, len_mid);
+    *len_t1 += len_k;
+
+    // remove trailing zeroes
+    mmclv_trim(p->t1, len_t1);
+}
+
+// ----------------------------------------------------------------
+//
+// Squaring with Karatsuba tri-section
+//
+// lo^2 + mid^2 + hi^2 + (lo+hi)^2 - lo^2 - hi^2 + (lo+mid)^2 - lo^2 - mid^2 + ...
+//
+// input
+//    p->t0
+// output
+//    p->t1
+//
+// complexity moves from (1/2 n^2) to (6/18 n^2)
+// ----------------------------------------------------------------
+
+static void mmclv_k3square(uint *len_t1, uint len_t0, struct mmclv_t *p)
+{
+    uint len_k = (len_t0 + 1) / 3;
+    uint len, len1, len2, len3, len4;
+
+    // lo^2
+    mmclv_square(p->t1, &len, p->t0, len_k); // square 1
+    while (len < 2 * len_k)
+    {
+        p->t1[len++] = MMCL_ZERO;
+    }
+
+    // mid^2
+    mmclv_square(p->t1 + 2 * len_k, &len, p->t0 + len_k, len_k); // square 2
+    while (len < 2 * len_k)
+    {
+        p->t1[2 * len_k + len++] = MMCL_ZERO;
+    }
+
+    // hi^2
+    mmclv_square(p->t1 + 4 * len_k, &len, p->t0 + 2 * len_k, len_t0 - 2 * len_k); // square 3
+    len1 = len + 4 * len_k;
+
+    // cross term (lo+mid)^2
+    mmclv_add(p->t3, &len, p->t0, len_k, p->t0 + len_k, len_k);
+    mmclv_square(p->t2, &len, p->t3, len); // square 4
+
+    // subtract squares
+    mmclv_sub(p->t2, &len, p->t2, len, p->t1, 2 * len_k);
+    mmclv_sub(p->t4, &len4, p->t2, len, p->t1 + 2 * len_k, 2 * len_k);
+
+    // cross term (lo+hi)^2
+    mmclv_add(p->t3, &len, p->t0, len_k, p->t0 + 2 * len_k, len_t0 - 2 * len_k);
+    mmclv_square(p->t2, &len, p->t3, len); // square 5
+
+    // subtract squares
+    mmclv_sub(p->t2, &len, p->t2, len, p->t1, 2 * len_k);
+    mmclv_sub(p->t3, &len3, p->t2, len, p->t1 + 4 * len_k, len1 - 4 * len_k);
+
+    // cross term (mid+hi)^2
+    mmclv_add(p->t0, &len, p->t0 + len_k, len_k, p->t0 + 2 * len_k, len_t0 - 2 * len_k);
+    mmclv_square(p->t2, &len, p->t0, len); // square 6
+
+    // subtract squares
+    mmclv_sub(p->t2, &len, p->t2, len, p->t1 + 2 * len_k, 2 * len_k);
+    mmclv_sub(p->t2, &len2, p->t2, len, p->t1 + 4 * len_k, len1 - 4 * len_k);
+
+    // glue the cross terms
+    mmclv_add(p->t1 + len_k, &len1, p->t1 + len_k, len1 - len_k, p->t4, len4);
+    len1 += len_k;
+    mmclv_add(p->t1 + 2 * len_k, &len1, p->t1 + 2 * len_k, len1 - 2 * len_k, p->t3, len3);
+    len1 += 2 * len_k;
+    mmclv_add(p->t1 + 3 * len_k, &len1, p->t1 + 3 * len_k, len1 - 3 * len_k, p->t2, len2);
+    len1 += 3 * len_k;
+
+    *len_t1 = len1;
+
+    // remove trailing zeroes
+    mmclv_trim(p->t1, len_t1);
+}
+
+// ------------------------------------------------------------------
+//
+// input two is the value 2 in montgomery form
+//
+// compute (two)^p mod ((b+1) << s) - b
+//
+// tmp buffer contains on output residue in montgomery form
+//
+// ------------------------------------------------------------------
+static void mmclv_exponentiate(__global v32_t *tmp, uint len_tmp, __global v32_t *two, __global v32_t *b)
+{
+    struct mmclv_t lmmcl;
+    uint len_t, p = MM;
+    __global v32_t *ptmp;
+
+    // save the shift value (bits)
+    lmmcl.s = p;
+    lmmcl.b = b;
+    lmmcl.len_b = K_LENGTH;
+    mmclv_trim(lmmcl.b, &lmmcl.len_b);
+
+    // ptmp : start of scratch memory area
+    ptmp = tmp;
+    lmmcl.t0 = ptmp;
+    ptmp += M_LENGTH + K_LENGTH + 2;
+    lmmcl.t1 = ptmp;
+    ptmp += 2 * M_LENGTH + 2;
+    lmmcl.t2 = ptmp;
+    ptmp += M_LENGTH + 2 * K_LENGTH + 2;
+    lmmcl.t3 = ptmp;
+    ptmp += M_LENGTH + 2;
+    lmmcl.t4 = ptmp;
+    ptmp += M_LENGTH + 2;
+    // ptmp : end of scratch memory area
+
+    // copy two in montgomery form
+    mmclv_cset(lmmcl.t0, &len_t, two, M_LENGTH);
+    mmclv_trim(lmmcl.t0, &len_t);
+
+    // square and reduce p times
+    while (p--)
+    {
+        mmclv_modsquare(&len_t, &lmmcl); // t0 = t0^2 % m
+    }
+
+    // subtract the modulus
+    // t0 += m - 2; while (t0 >=m ) t0 -= m; subtract at most 2 times.
+    mmclv_modulus_subtract(len_t, two, &lmmcl);
+
+}
+
+/* SQUARE 0x09 0x09 -> 0x12 */
+
+static void mmclv_square_0x09(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x01];
+    ta = a[0x02];
+    tb = a[0x08];
+    ss0 = mul_lo(tc, tb); /* a[0x01] * a[0x08] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x01] * a[0x08] */
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x02] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x05];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x03];
+    ta = a[0x04];
+    tb = a[0x08];
+    ss0 = mul_lo(tc, tb); /* a[0x03] * a[0x08] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x03] * a[0x08] */
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x04] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x05];
+    ta = a[0x06];
+    tb = a[0x08];
+    ss0 = mul_lo(tc, tb); /* a[0x05] * a[0x08] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x05] * a[0x08] */
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x06] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x07];
+    tb = a[0x08];
+    ss0 = mul_lo(tc, tb); /* a[0x07] * a[0x08] */
+    ss2 = mul_hi(tc, tb); /* a[0x07] * a[0x08] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x11] = (v32_t)cc0;
+}
+
+
+/* SQUARE 0x0a 0x0a -> 0x14 */
+
+static void mmclv_square_0x0a(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x00];
+    ta = a[0x01];
+    tb = a[0x09];
+    ss0 = mul_lo(tc, tb); /* a[0x00] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x00] * a[0x09] */
+
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x09] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x01] * a[0x09] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x02];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x01] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x01] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x05];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x02];
+    ta = a[0x03];
+    tb = a[0x09];
+    ss0 = mul_lo(tc, tb); /* a[0x02] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x02] * a[0x09] */
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x09] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x03] * a[0x09] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x05];
+    tb = a[0x09];
+    ss0 = mul_lo(tc, tb); /* a[0x04] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x04] * a[0x09] */
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x09] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x05] * a[0x09] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x07];
+    tb = a[0x09];
+    ss0 = mul_lo(tc, tb); /* a[0x06] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x06] * a[0x09] */
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x09] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x07] * a[0x09] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    tb = a[0x09];
+    ss0 = mul_lo(tc, tb); /* a[0x08] * a[0x09] */
+    ss2 = mul_hi(tc, tb); /* a[0x08] * a[0x09] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x09] * a[0x09] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x09] * a[0x09] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x11] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x12] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x13] = (v32_t)cc0;
+}
+
+/* SQUARE 0x0b 0x0b -> 0x16 */
+
+static void mmclv_square_0x0b(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    ta = a[0x00];
+    tb = a[0x09];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x09] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0a] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x01];
+    ta = a[0x02];
+    tb = a[0x0a];
+    ss0 = mul_lo(tc, tb); /* a[0x01] * a[0x0a] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x01] * a[0x0a] */
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0a] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x02] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x03];
+    ta = a[0x04];
+    tb = a[0x0a];
+    ss0 = mul_lo(tc, tb); /* a[0x03] * a[0x0a] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x03] * a[0x0a] */
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0a] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x04] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x05];
+    ta = a[0x06];
+    tb = a[0x0a];
+    ss0 = mul_lo(tc, tb); /* a[0x05] * a[0x0a] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x05] * a[0x0a] */
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0a] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x06] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x07];
+    ta = a[0x08];
+    tb = a[0x0a];
+    ss0 = mul_lo(tc, tb); /* a[0x07] * a[0x0a] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x07] * a[0x0a] */
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0a] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x08] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x09] * a[0x09] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x09] * a[0x09] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x11] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x12] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x09];
+    tb = a[0x0a];
+    ss0 = mul_lo(tc, tb); /* a[0x09] * a[0x0a] */
+    ss2 = mul_hi(tc, tb); /* a[0x09] * a[0x0a] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x13] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x14] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x15] = (v32_t)cc0;
+}
+
+/* SQUARE 0x0c 0x0c -> 0x18 */
+
+static void mmclv_square_0x0c(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    ta = a[0x00];
+    tb = a[0x09];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x09] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0a] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x00];
+    ta = a[0x01];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x00] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x00] * a[0x0b] */
+
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0b] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x01] * a[0x0b] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x02];
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x01] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x01] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x06];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x02];
+    ta = a[0x03];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x02] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x02] * a[0x0b] */
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0b] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x03] * a[0x0b] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x07];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x05];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x04] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x04] * a[0x0b] */
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0b] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x05] * a[0x0b] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x08];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x07];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x06] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x06] * a[0x0b] */
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0b] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x07] * a[0x0b] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x09] * a[0x09] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x09] * a[0x09] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x11] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x12] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x09];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x08] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x08] * a[0x0b] */
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0b] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x09] * a[0x0b] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x13] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x14] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    tb = a[0x0b];
+    ss0 = mul_lo(tc, tb); /* a[0x0a] * a[0x0b] */
+    ss2 = mul_hi(tc, tb); /* a[0x0a] * a[0x0b] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x15] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x16] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x17] = (v32_t)cc0;
+}
+
+/* SQUARE 0x12 0x12 -> 0x24 */
+
+static void mmclv_square_0x12(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    ta = a[0x00];
+    tb = a[0x09];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x09] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0a] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0c];
+    ta = a[0x00];
+    tb = a[0x0b];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0b] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0c] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0c] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0e];
+    ta = a[0x00];
+    tb = a[0x0d];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0d] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0d] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0e] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0e] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0c];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x0b];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x06];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x06] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x10];
+    ta = a[0x00];
+    tb = a[0x0f];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0f] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0f] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x10] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x10] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0e];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x0d];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x0c];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x0b];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x06];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x06] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x06] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x07];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x07] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x07] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x00];
+    ta = a[0x01];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x00] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x00] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x01] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x02];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x01] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x01] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x0b];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x09];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x09] * a[0x09] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x09] * a[0x09] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x11] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x12] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x02];
+    ta = a[0x03];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x02] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x02] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x03] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0b];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x13] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x14] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x05];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x04] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x04] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x05] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0b];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x15] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x16] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x07];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x06] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x06] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x07] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0b];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0b] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0c] * a[0x0c] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0c] * a[0x0c] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x17] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x18] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x09];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x08] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x08] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x09] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0b];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0b] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0c];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0c] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0c] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x0c] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0c] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0d] * a[0x0d] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0d] * a[0x0d] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x19] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    ta = a[0x0b];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x0a] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0a] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0b] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0c];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0c] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0c] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0d];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0c] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0c] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0d] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0d] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x0d] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0d] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0e] * a[0x0e] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0e] * a[0x0e] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0c];
+    ta = a[0x0d];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x0c] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0c] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x0d] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0d] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0e];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0d] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0d] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0e] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0e] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0e] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0e] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0f] * a[0x0f] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0f] * a[0x0f] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0e];
+    ta = a[0x0f];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x0e] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0e] * a[0x11] */
+
+    t = mul_lo(ta, tb); /* a[0x0f] * a[0x11] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0f] * a[0x11] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0f] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0f] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x10] * a[0x10] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x10] * a[0x10] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x20] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x10];
+    tb = a[0x11];
+    ss0 = mul_lo(tc, tb); /* a[0x10] * a[0x11] */
+    ss2 = mul_hi(tc, tb); /* a[0x10] * a[0x11] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x11] * a[0x11] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x11] * a[0x11] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x21] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x22] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x23] = (v32_t)cc0;
+}
+
+/* SQUARE 0x13 0x13 -> 0x26 */
+
+static void mmclv_square_0x13(__global v32_t *r, __global v32_t *a)
+{
+    v32_t cc0, cc1, cc2, cc3, cc4, cc5;
+    v32_t ss0, ss1, ss2, ss3, ss4, ss5;
+    v32_t t, ta, tb, tc;
+
+    ta = a[0x00];
+    t = mul_lo(ta, ta); /* a[0x00] * a[0x00] */
+    r[0x00] = t;
+    cc0 = mul_hi(ta, ta); /* a[0x00] * a[0x00] */
+    cc1 = MMCL_ZERO;
+
+    tc = a[0x02];
+    ta = a[0x00];
+    tb = a[0x01];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x01] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x01] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x02] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x02] */
+    ss5 = MMCL_ZERO;
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x01] * a[0x01] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x01] * a[0x01] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x01] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x02] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x04];
+    ta = a[0x00];
+    tb = a[0x03];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x03] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x03] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x04] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x04] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x02];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x02] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x02] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x03] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x02] * a[0x02] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x02] * a[0x02] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x03] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x04] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x06];
+    ta = a[0x00];
+    tb = a[0x05];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x05] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x05] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x06] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x06] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x03];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x03] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x03] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x04] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x03] * a[0x03] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x03] * a[0x03] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x05] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x06] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x08];
+    ta = a[0x00];
+    tb = a[0x07];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x07] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x07] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x08] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x08] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x04];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x04] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x04] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x05] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x04] * a[0x04] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x04] * a[0x04] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x07] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x08] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0a];
+    ta = a[0x00];
+    tb = a[0x09];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x09] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x09] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0a] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0a] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x05];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x05] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x05] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x06] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x05] * a[0x05] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x05] * a[0x05] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x09] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0c];
+    ta = a[0x00];
+    tb = a[0x0b];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0b] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0b] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0c] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0c] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x06];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x06] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x06] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x07] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x06] * a[0x06] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x06] * a[0x06] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0e];
+    ta = a[0x00];
+    tb = a[0x0d];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0d] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0d] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x0e] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x0e] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0c];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x0b];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x06];
+    tb = a[0x07];
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x07] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x07] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x06] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x06] * a[0x08] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x07] * a[0x07] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x07] * a[0x07] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x0e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x10];
+    ta = a[0x00];
+    tb = a[0x0f];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x0f] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x0f] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x10] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x10] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x0e];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x0d];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x0c];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x0b];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x06];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x06] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x06] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x07];
+    tb = a[0x08];
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x08] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x08] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x07] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x07] * a[0x09] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x08] * a[0x08] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x08] * a[0x08] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x0f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x10] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x12];
+    ta = a[0x00];
+    tb = a[0x11];
+    ss0 = mul_lo(ta, tb); /* a[0x00] * a[0x11] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(ta, tb); /* a[0x00] * a[0x11] */
+
+    t = mul_lo(ta, tc); /* a[0x00] * a[0x12] */
+    ss2 += t;
+    ss3 = MMCL_ZERO - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tc); /* a[0x00] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = tb;
+    ta = a[0x01];
+    tb = a[0x10];
+    t = mul_lo(ta, tb); /* a[0x01] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x01] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x01] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x01] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x02];
+    tb = a[0x0f];
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x02] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x02] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x02] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x03];
+    tb = a[0x0e];
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x03] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x03] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x04];
+    tb = a[0x0d];
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x04] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x04] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x05];
+    tb = a[0x0c];
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x05] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x05] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x06];
+    tb = a[0x0b];
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x06] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x06] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x07];
+    tb = a[0x0a];
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x07] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x07] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = tb;
+    ta = a[0x08];
+    tb = a[0x09];
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x09] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x09] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tc); /* a[0x08] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tc); /* a[0x08] * a[0x0a] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x09] * a[0x09] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x09] * a[0x09] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x11] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x12] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    /* -------- */
+
+    tc = a[0x01];
+    ta = a[0x02];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x01] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x01] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x02] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x02] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x03];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x02] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x02] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x03] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x03] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x04];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x03] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x03] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x04] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0b];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0b] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0a];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0a] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0a] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0a] * a[0x0a] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x13] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x14] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x03];
+    ta = a[0x04];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x03] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x03] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x04] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x04] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x05];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x04] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x04] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x05] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x05] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x06];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x05] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x05] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x06] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x0c] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0b];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0b] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0b] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0b] * a[0x0b] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x15] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x16] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x05];
+    ta = a[0x06];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x05] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x05] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x06] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x06] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x07];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x06] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x06] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x07] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x07] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x08];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x07] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x07] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x08] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0b];
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0b] * a[0x0d] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0c];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x0c] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x0c] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0c] * a[0x0c] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0c] * a[0x0c] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x17] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x18] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x07];
+    ta = a[0x08];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x07] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x07] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x08] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x08] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x09];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x08] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x08] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x09] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x09] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0a];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x09] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x09] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0a] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0b];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0b] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0c];
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0c] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0c] * a[0x0e] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0d];
+    t = mul_lo(tc, tb); /* a[0x0c] * a[0x0d] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0c] * a[0x0d] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0d] * a[0x0d] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0d] * a[0x0d] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x19] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1a] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x09];
+    ta = a[0x0a];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x09] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x09] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x0a] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0a] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0b];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x0a] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0a] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0b] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0b] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0c];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0b] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0b] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0c] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0c] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0d];
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0c] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0c] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0d] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0d] * a[0x0f] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0e];
+    t = mul_lo(tc, tb); /* a[0x0d] * a[0x0e] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0d] * a[0x0e] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0e] * a[0x0e] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0e] * a[0x0e] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1b] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1c] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0b];
+    ta = a[0x0c];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x0b] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0b] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x0c] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0c] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0d];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x0c] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0c] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0d] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0d] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    ta = a[0x0e];
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0d] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0d] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0e] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0e] * a[0x10] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x0f];
+    t = mul_lo(tc, tb); /* a[0x0e] * a[0x0f] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0e] * a[0x0f] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x0f] * a[0x0f] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x0f] * a[0x0f] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1d] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x1e] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0d];
+    ta = a[0x0e];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x0d] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0d] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x0e] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x0e] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    ta = a[0x0f];
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x0e] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0e] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    t = mul_lo(ta, tb); /* a[0x0f] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+    t = mul_hi(ta, tb); /* a[0x0f] * a[0x11] */
+    ss4 += t;
+    ss5 -= mmclv_isless(ss4, t);
+
+    tc = ta;
+    tb = a[0x10];
+    t = mul_lo(tc, tb); /* a[0x0f] * a[0x10] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x0f] * a[0x10] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x10] * a[0x10] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x10] * a[0x10] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x1f] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x20] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x0f];
+    ta = a[0x10];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x0f] * a[0x12] */
+    ss1 = MMCL_ZERO;
+    ss2 = mul_hi(tc, tb); /* a[0x0f] * a[0x12] */
+
+    t = mul_lo(ta, tb); /* a[0x10] * a[0x12] */
+    ss2 += t;
+    ss3 = 0 - mmclv_isless(ss2, t);
+    ss4 = mul_hi(ta, tb); /* a[0x10] * a[0x12] */
+    ss5 = MMCL_ZERO;
+
+    tc = ta;
+    tb = a[0x11];
+    t = mul_lo(tc, tb); /* a[0x10] * a[0x11] */
+    ss0 += t;
+    ss1 -= mmclv_isless(ss0, t);
+    t = mul_hi(tc, tb); /* a[0x10] * a[0x11] */
+    ss2 += t;
+    ss3 -= mmclv_isless(ss2, t);
+
+    // accumulate
+    cc1 += (ss1 << 1) + (ss0 >> 31);
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = (ss3 << 1) + (ss2 >> 31);
+    cc2 = ss2 << 1;
+    cc5 = (ss5 << 1) + (ss4 >> 31);
+    cc4 = ss4 << 1;
+    t = mul_lo(tb, tb); /* a[0x11] * a[0x11] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    t = mul_hi(tb, tb); /* a[0x11] * a[0x11] */
+    cc4 += t;
+    cc5 -= mmclv_isless(cc4, t);
+
+    // shift
+    r[0x21] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x22] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    tc = a[0x11];
+    tb = a[0x12];
+    ss0 = mul_lo(tc, tb); /* a[0x11] * a[0x12] */
+    ss2 = mul_hi(tc, tb); /* a[0x11] * a[0x12] */
+    // accumulate
+    cc1 += ss0 >> 31;
+    t = ss0 << 1;
+    cc0 += t;
+    cc1 -= mmclv_isless(cc0, t);
+    cc3 = ss2 >> 31;
+    cc2 = ss2 << 1;
+    t = mul_lo(tb, tb); /* a[0x12] * a[0x12] */
+    cc2 += t;
+    cc3 -= mmclv_isless(cc2, t);
+    cc4 = mul_hi(tb, tb); /* a[0x12] * a[0x12] */
+    cc5 = MMCL_ZERO;
+
+    // shift
+    r[0x23] = (v32_t)cc0;
+    cc2 += cc1;
+    cc3 -= mmclv_isless(cc2, cc1);
+    r[0x24] = (v32_t)cc2;
+    cc0 = cc4 + cc3;
+    cc1 = cc5 - mmclv_isless(cc0, cc3);
+
+    r[0x25] = (v32_t)cc0;
+}
