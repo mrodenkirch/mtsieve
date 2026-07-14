@@ -57,6 +57,7 @@ private:
    uint64_t  il_MaxK;
    uint64_t  il_TermsMinK;
    uint64_t  il_ExpectedTerms;
+   uint64_t *il_k;
 
    uint32_t *bufferIn;
    uint32_t *bufferOut;
