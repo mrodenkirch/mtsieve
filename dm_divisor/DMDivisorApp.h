@@ -11,11 +11,24 @@
 #ifndef _DMDivisorApp_H
 #define _DMDivisorApp_H
 
-#include <gmp.h>
 #include "../core/FactorApp.h"
 
 #define KMAX_MAX ((UINT64_C(1)<<62)-1)
 #define NMAX_MAX (1 << 31)
+
+// Arrays cannot have more than 2^32 elements on some systems.
+// We will limit the vector to have at most 2^30 on all systems.
+#define BITS_PER_ARRAY     30
+#define TERMS_PER_VECTOR   (1 << BITS_PER_ARRAY)
+
+// But we can have a vector of vectors, so that is what we are going
+// to do to get beyond the 2^32 limit for an individual array.
+
+// Only k % 4 = 0 and k % 4 = 1 can be factors
+// Even k are tracked in iv_MMPTermsKm40.
+// Odd k are tracked in iv_MMPTermsKm41.
+#define IDX_K(k)           ((((((k) & 1) ? (k)-1 : (k)) - il_TermsMinK) / 4) >> BITS_PER_ARRAY)
+#define BIT_K(k)           ((((((k) & 1) ? (k)-1 : (k)) - il_TermsMinK) / 4) & (TERMS_PER_VECTOR - 1))
 
 typedef enum { FF_UNKNOWN = 1, FF_ABCD, FF_ABC } format_t;
 
@@ -37,6 +50,7 @@ public:
    uint64_t          GetMaxK(void) { return il_MaxK; };
    uint32_t          GetN(void) { return ii_N; };
    uint32_t          GetMaxGpuFactors(void) { return ii_MaxGpuFactors; };
+   uint32_t          GetVectorSize(void) { return ii_VectorSize; };
    
    void              ReportFactor(uint64_t theFactor, uint64_t k, bool verifyFactor);
 
@@ -73,6 +87,7 @@ private:
    bool              ib_TestTerms;
    bool              ib_WriteWhenDone;
    uint32_t          ii_MaxGpuFactors;
+   uint32_t          ii_VectorSize;
 };
 
 #endif

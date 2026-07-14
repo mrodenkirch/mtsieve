@@ -137,7 +137,7 @@ PRIMESIEVE_OBJS=primesieve/src/Erat.o primesieve/src/EratBig.o primesieve/src/Er
 AF_OBJS=alternating_factorial/AlternatingFactorialApp_cpu.o alternating_factorial/AlternatingFactorialWorker_cpu.o
 CC_OBJS=cunningham_chain/CunninghamChainApp.o cunningham_chain/CunninghamChainWorker.o
 CK_OBJS=carol_kynea/CarolKyneaApp.o carol_kynea/CarolKyneaWorker.o
-DMD_OBJS=dm_divisor/DMDivisorApp.o dm_divisor/DMDivisorWorker.o
+DMD_OBJS=dm_divisor/DMDivisorApp.o dm_divisor/DMDivisorWorker.o dm_divisor/DMDivisorTester.o
 FBNC_OBJS=fixed_bnc/FixedBNCApp.o fixed_bnc/FixedBNCWorker.o
 FKBN_OBJS=fixed_kbn/FixedKBNApp.o fixed_kbn/FixedKBNWorker.o
 GCW_OBJS=cullen_woodall/CullenWoodallApp_cpu.o cullen_woodall/CullenWoodallWorker_cpu.o
@@ -163,7 +163,7 @@ XYYX_OBJS=xyyx/XYYXApp_cpu.o xyyx/XYYXWorker_cpu.o xyyx/XYYXSparseWorker_cpu.o
 
 AF_OPENCL_OBJS=alternating_factorial/AlternatingFactorialApp_opencl.o alternating_factorial/AlternatingFactorialWorker_opencl.o alternating_factorial/AlternatingFactorialGpuWorker_opencl.o
 CK_OPENCL_OBJS=carol_kynea/CarolKyneaApp_opencl.o carol_kynea/CarolKyneaWorker_opencl.o carol_kynea/CarolKyneaGpuWorker_opencl.o
-DM_OPENCL_OBJS=dm_divisor/DMDivisorApp_opencl.o dm_divisor/DMDivisorWorker_opencl.o dm_divisor/DMDivisorGpuWorker_opencl.o
+DM_OPENCL_OBJS=dm_divisor/DMDivisorApp_opencl.o dm_divisor/DMDivisorWorker_opencl.o dm_divisor/DMDivisorGpuWorker_opencl.o dm_divisor/DMDivisorTester_opencl.o
 GCW_OPENCL_OBJS=cullen_woodall/CullenWoodallApp_opencl.o cullen_woodall/CullenWoodallWorker_opencl.o cullen_woodall/CullenWoodallGpuWorker_opencl.o
 GFND_OPENCL_OBJS=gfn_divisor/GFNDivisorApp_opencl.o gfn_divisor/GFNDivisorTester_opencl.o gfn_divisor/GFNDivisorWorker_opencl.o gfn_divisor/GFNDivisorGpuWorker_opencl.o
 HCW_OPENCL_OBJS=hyper_cullen_woodall/HyperCullenWoodallApp_opencl.o hyper_cullen_woodall/HyperCullenWoodallWorker_opencl.o hyper_cullen_woodall/HyperCullenWoodallGpuWorker_opencl.o
@@ -183,7 +183,7 @@ SR2_OPENCL_OBJS=sierpinski_riesel/SierpinskiRieselApp_opencl.o sierpinski_riesel
 XYYX_OPENCL_OBJS=xyyx/XYYXApp_opencl.o xyyx/XYYXWorker_opencl.o xyyx/XYYXGpuWorker_opencl.o xyyx/XYYXSparseWorker_opencl.o xyyx/XYYXSparseGpuWorker_opencl.o
 
 CK_METAL_OBJS=carol_kynea/CarolKyneaApp_metal.o carol_kynea/CarolKyneaWorker_metal.o carol_kynea/CarolKyneaGpuWorker_metal.o
-DM_METAL_OBJS=dm_divisor/DMDivisorApp_metal.o dm_divisor/DMDivisorWorker_metal.o dm_divisor/DMDivisorGpuWorker_metal.o
+DM_METAL_OBJS=dm_divisor/DMDivisorApp_metal.o dm_divisor/DMDivisorWorker_metal.o dm_divisor/DMDivisorGpuWorker_metal.o dm_divisor/DMDivisorTester_metal.o
 GCW_METAL_OBJS=cullen_woodall/CullenWoodallApp_metal.o cullen_woodall/CullenWoodallWorker_metal.o cullen_woodall/CullenWoodallGpuWorker_metal.o
 HCW_METAL_OBJS=hyper_cullen_woodall/HyperCullenWoodallApp_gpu.o hyper_cullen_woodall/HyperCullenWoodallWorker_metal.o \
    hyper_cullen_woodall/HyperCullenWoodallSparseWorker_metal.o hyper_cullen_woodall/HyperCullenWoodallGpuWorker_metal.o hyper_cullen_woodall/HyperCullenWoodallSparseGpuWorker_metal.o
@@ -209,7 +209,7 @@ METAL_LIBS=alternating_factorial/af_kernel.metallib cullen_woodall/cw_kernel.met
    gfn_divisor/gfn_kernel.metallib multi_factorial/mf_kernel.metallib primes_in_x/pix_kernel.metallib \
    primorial/primorial_kernel.metallib sierpinski_riesel/cisonesingle_kernel.metallib sierpinski_riesel/generic_kernel.metallib \
    smarandache/sm_kernel.metallib smarandache_wellin/smw_kernel.metallib xyyx/xyyx_kernel.metallib lifchitz/lifchitz_kernel.metallib 
-GPU_HEADERS=alternating_factorial/af_kernel.gpu.h cullen_woodall/cw_kernel.gpu.h dm_divisor/dm_kernel.gpu.h gfn_divisor/gfn_kernel.gpu.h \
+GPU_HEADERS=alternating_factorial/af_kernel.gpu.h cullen_woodall/cw_kernel.gpu.h dm_divisor/dm_kernel.gpu.h mmcl_kernel.h gfn_divisor/gfn_kernel.gpu.h \
    multi_factorial/mf_kernel.gpu.h primes_in_x/pix_kernel.gpu.h primorial/primorial_kernel.gpu.h \
    sierpinski_riesel/cisonesingle_kernel.gpu.h sierpinski_riesel/generic_kernel.gpu.h \
    smarandache/sm_kernel.gpu.h smarandache_wellin/smw_kernel.gpu.h xyyx/xyyx_kernel.gpu.h lifchitz/lifchitz_kernel.gpu.h
@@ -295,6 +295,7 @@ alternating_factorial/AlternatingFactorialGpuWorker_metal.o: alternating_factori
 carol_kynea/CarolKynealGpuWorker_metal.o: carol_kynea/ck_kernel.gpu.h carol_kynea/ck_kernel.metallib
 cullen_woodall/CullenWoodallGpuWorker_metal.o: cullen_woodall/cw_kernel.gpu.h cullen_woodall/cw_kernel.metallib
 dm_divisor/DMDivisorGpuWorker_metal.o: dm_divisor/dm_kernel.gpu.h dm_divisor/dm_kernel.metallib
+dm_divisor/DMDivisorTester_metal.o: dm_divisor/mmcl_kernel.gpu.h dm_divisor/mmcl_kernel.metallib
 gfn_divisor/GFNDivisorGpuWorker_metal.o: gfn_divisor/gfn_kernel.gpu.h gfn_divisor/gfn_kernel.metallib
 hyper_cullen_woodall/HyperCullenWoodallGpuWorker_metal.o: hyper_cullen_woodall/hcw_kernel.gpu.h hyper_cullen_woodall/hcw_kernel.metallib
 lifchitz/LitchitzGpuWorker_metal.o: lifchitz/lifchitz_kernel.gpu.h lifchitz/lifchitz_kernel.metallib
@@ -313,6 +314,7 @@ alternating_factorial/AlternatingFactorialGpuWorker_opencl.o: alternating_factor
 carol_kynea/CarolKyneaGpuWorker_opencl.o: carol_kynea/ck_kernel.gpu.h
 cullen_woodall/CullenWoodallGpuWorker_opencl.o: cullen_woodall/cw_kernel.gpu.h
 dm_divisor/DMDivisorGpuWorker_opencl.o: dm_divisor/dm_kernel.gpu.h
+dm_divisor/DMDivisorTester_opencl.o: dm_divisor/mmcl_kernel.gpu.h
 gfn_divisor/GFNDivisorGpuWorker_opencl.o: gfn_divisor/gfn_kernel.gpu.h
 hyper_cullen_woodall/HyperCullenWoodallGpuWorker_opencl.o: hyper_cullen_woodall/hcw_kernel.gpu.h
 lifchitz/LifchitzGpuWorker_opencl.o: lifchitz/lifchitz_kernel.gpu.h

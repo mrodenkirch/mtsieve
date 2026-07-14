@@ -11,12 +11,14 @@
 
 #include <cinttypes>
 #include <time.h>
+#include <gmp.h>
 #include "../core/inline.h"
 #include "../core/Parser.h"
 #include "../core/Clock.h"
 #include "../core/MpArith.h"
 #include "DMDivisorApp.h"
 #include "DMDivisorWorker.h"
+#include "DMDivisorTester.h"
 
 #if defined(USE_OPENCL) || defined(USE_METAL)
 #include "DMDivisorGpuWorker.h"
@@ -25,89 +27,77 @@
 #define APP_NAME        "dmdsieve"
 #endif
 
-#define APP_VERSION     "1.8.8"
-
-// Arrays cannot have more than 2^32 elements on some systems.
-// We will limit the vector to have at most 2^30 on all systems.
-#define BITS_PER_ARRAY     30
-#define TERMS_PER_VECTOR   (1 << BITS_PER_ARRAY)
-
-// But we can have a vector of vectors, so that is what we are going
-// to do to get beyond the 2^32 limit for an individual array.
-
-// Only k % 4 = 0 and k % 4 = 1 can be factors
-// Even k are tracked in iv_MMPTermsKm40.
-// Odd k are tracked in iv_MMPTermsKm41.
-#define IDX_K(k)           ((((((k) & 1) ? (k)-1 : (k)) - il_TermsMinK) / 4) >> BITS_PER_ARRAY)
-#define BIT_K(k)           ((((((k) & 1) ? (k)-1 : (k)) - il_TermsMinK) / 4) & (TERMS_PER_VECTOR - 1))
+#define APP_VERSION     "2.0"
 
 #define MERSENNE_PRIMES    52
 
 typedef struct {
    uint32_t n;
-   uint32_t factorsPerSecond;
-   uint32_t secodsPerFactor;
+   uint32_t cpuFactorsPerSecond;
+   uint32_t gpuFactorsPerSecond;
+   uint32_t cpuSecondsPerFactor;
+   uint32_t gpuSecondsPerFactor;
    uint32_t minutesForAverage;
 } dmd_t;
 
 // Eventually this program will calculate optimal removal rate on the fly
 // rather than being hard-coded in this table.
 dmd_t  dmdList[MERSENNE_PRIMES] = {
-   {        2,       0,     0,    0},
-   {        3,       0,     0,    0},
-   {        5,       0,     0,    0},
-   {        7,       0,     0,    0},
-   {       13, 5000000,     0,    0},
-   {       17, 4000000,     0,    0},
-   {       19, 3000000,     0,    0},
-   {       31, 1000000,     0,    0},
-   {       61,  400000,     0,    0},
-   {       89,  200000,     0,    0},
-   {      107,  100000,     0,    0},
-   {      127,   80000,     0,    0},
-   {      521,   20000,     0,    1},
-   {      607,    9000,     0,    1},
-   {     1279,    1800,     0,    1},
-   {     2203,     500,     0,    1},
-   {     2281,     400,     0,    1},
-   {     3217,     200,     0,    1},
-   {     4253,      80,     0,    1},
-   {     4423,      70,     0,    1},
-   {     9689,      10,     0,    1},
-   {     9941,       9,     0,    1},
-   {    11213,       8,     0,    1},
-   {    19937,       4,     0,    1},
-   {    21701,       2,     0,    1},
-   {    23209,       2,     0,    1},
+   {        2,       0,      0,     0,     0,    0},
+   {        3,       0,      0,     0,     0,    0},
+   {        5,       0,      0,     0,     0,    0},
+   {        7,       0,      0,     0,     0,    0},
+   {       13, 5000000,      0,     0,     0,    0},
+   {       17, 4000000,      0,     0,     0,    0},
+   {       19, 3000000,      0,     0,     0,    0},
+   {       31, 1000000,      0,     0,     0,    0},
+   {       61,  400000,      0,     0,     0,    0},
+   {       89,  200000,      0,     0,     0,    0},
+   {      107,  100000,      0,     0,     0,    0},
+   {      127,   80000,      0,     0,     0,    0},
+   {      521,   20000, 300000,     0,     0,    1},
+   {      607,    9000, 150000,     0,     0,    1},
+   {     1279,    1800,  27000,     0,     0,    1},
+   {     2203,     500,   7500,     0,     0,    1},
+   {     2281,     400,   6000,     0,     0,    1},
+   {     3217,     200,   3000,     0,     0,    1},
+   {     4253,      80,   1200,     0,     0,    1},
+   {     4423,      70,   1000,     0,     0,    1},
+   {     9689,      10,    150,     0,     0,    1},
+   {     9941,       9,    135,     0,     0,    1},
+   {    11213,       8,    120,     0,     0,    1},
+   {    19937,       4,     60,     0,     0,    1},
+   {    21701,       2,     30,     0,     0,    1},
+   {    23209,       2,     30,     0,     0,    1},
 
 // Potential divisors for MMs here and below should be sieved with dmdsieve, but PRP tested
 // with external software (such as pfgw) before doing any MM divisibility testing with pfgw.
-   {    44497,       0,     7,    5},
-   {    86243,       0,    10,    5},
-   {   110503,       0,    30,    6}, 
-   {   132049,       0,    50,    7},
-   {   216091,       0,    80,   10},
-   {   756839,       0,   250,  100},
-   {   859433,       0,   400,  200},
-   {  1257787,       0,   800,  400},
-   {  1398269,       0,   950,  500},
-   {  2976221,       0,  2000, 1000},
-   {  3021377,       0,     0,    0},
-   {  6972593,       0,     0,    0},
-   { 13466917,       0,     0,    0},
-   { 20996011,       0,     0,    0},
-   { 24036583,       0,     0,    0},
-   { 25964951,       0,     0,    0},
-   { 30402457,       0,     0,    0},
-   { 32582657,       0,     0,    0},
-   { 37156667,       0,     0,    0},
-   { 42643801,       0,     0,    0},
-   { 43112609,       0,     0,    0},
-   { 57885161,       0,     0,    0},
-   { 74207281,       0,     0,    0},
-   { 77232917,       0,     0,    0},
-   { 82589933,       0,     0,    0},
-   {136279841,       0,     0,    0}
+   {    44497,       0,      3,     7,     0,    5},
+   {    86243,       0,      2,    10,     0,    5},
+   {   110503,       0,      0,    30,     2,    6}, 
+   {   132049,       0,      0,    50,     0,    7},
+   {   216091,       0,      0,    80,     0,   10},
+   {   756839,       0,      0,   250,     0,  100},
+   {   859433,       0,      0,   400,     0,  200},
+   {  1257787,       0,      0,   800,     0,  400},
+   {  1398269,       0,      0,   950,     0,  500},
+   {  2976221,       0,      0,  2000,     0, 1000},
+   {  3021377,       0,      0,     0,     0,    0},
+   {  6972593,       0,      0,     0,     0,    0},
+   { 13466917,       0,      0,     0,     0,    0},
+   { 20996011,       0,      0,     0,     0,    0},
+   { 24036583,       0,      0,     0,     0,    0},
+   { 25964951,       0,      0,     0,     0,    0},
+   { 30402457,       0,      0,     0,     0,    0},
+   { 32582657,       0,      0,     0,     0,    0},
+   { 37156667,       0,      0,     0,     0,    0},
+   { 42643801,       0,      0,     0,     0,    0},
+   { 43112609,       0,      0,     0,     0,    0},
+   { 57885161,       0,      0,     0,     0,    0},
+   { 74207281,       0,      0,     0,     0,    0},
+   { 77232917,       0,      0,     0,     0,    0},
+   { 82589933,       0,      0,     0,     0,    0},
+   {136279841,       0,      0,     0,     0,    0}
 };
 
 // This is declared in App.h, but implemented here.  This means that App.h
@@ -134,6 +124,7 @@ DMDivisorApp::DMDivisorApp() : FactorApp()
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
    ii_MaxGpuFactors = GetGpuWorkGroups() * 1000;
+   ii_VectorSize = 4;
 #endif
 }
 
@@ -149,7 +140,8 @@ void DMDivisorApp::Help(void)
    printf("-y --writewhendone    Write output file only when sieving is completed\n");
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   printf("-M --maxfactors=M        max number of factors to support per GPU worker chunk (default %u)\n", ii_MaxGpuFactors);
+   printf("-M --maxfactors=M     Max number of factors to support per GPU worker chunk (default %u)\n", ii_MaxGpuFactors);
+   printf("-V --vectorsize=V     When using -x, the number of elements per vector (1, 2, 4, 8, 16) (default %u)\n", ii_VectorSize);
 #endif
 }
 
@@ -167,9 +159,10 @@ void  DMDivisorApp::AddCommandLineOptions(std::string &shortOpts, struct option 
    AppendLongOpt(longOpts, "writewhendone",     no_argument,       0, 'y');
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   shortOpts += "M:";
+   shortOpts += "M:V:";
    
    AppendLongOpt(longOpts, "maxfactors",        required_argument, 0, 'M');
+   AppendLongOpt(longOpts, "vectorsize",        required_argument, 0, 'V');
 #endif
 }
 
@@ -184,7 +177,7 @@ parse_t DMDivisorApp::ParseOption(int opt, char *arg, const char *source)
    {
       case 'f':
          char value;
-         status = Parser::Parse(arg, "AB", value);
+         status = Parser::Parse(arg, "AD", value);
          
          it_Format = FF_UNKNOWN;
    
@@ -221,6 +214,12 @@ parse_t DMDivisorApp::ParseOption(int opt, char *arg, const char *source)
       case 'M':
          status = Parser::Parse(arg, 1, 100000000, ii_MaxGpuFactors);
          break;
+      case 'V':
+         status = Parser::Parse(arg, 1, 32, ii_VectorSize);
+
+         if (ii_VectorSize != 1 && ii_VectorSize != 2 && ii_VectorSize != 4 && ii_VectorSize != 8 && ii_VectorSize != 16)
+            status = P_FAILURE;
+         break;
 #endif
    }
 
@@ -232,10 +231,10 @@ void DMDivisorApp::ValidateOptions(void)
    uint32_t vCount, idx;
 
 #ifdef WIN32
-   if (sizeof(unsigned long long) != sizeof(mp_limb_t))
+   if (ib_TestTerms && sizeof(unsigned long long) != sizeof(mp_limb_t))
      FatalError("GMP limb size is not 64 bits");
 #else
-   if (sizeof(unsigned long) != sizeof(mp_limb_t))
+   if (ib_TestTerms && sizeof(unsigned long) != sizeof(mp_limb_t))
      FatalError("GMP limb size is not 64 bits");
 #endif
 
@@ -425,30 +424,50 @@ void DMDivisorApp::ValidateOptions(void)
       double sqrtK = sqrt(il_MaxK);
       SetMaxPrime((uint64_t) sqrtK * (2 << (ii_N+1)), "sqrt of largest term");
    }
-
+    
    for (uint32_t i=0; i<MERSENNE_PRIMES; i++)
    {
       if (dmdList[i].n == ii_N)
       {
-         if (dmdList[i].minutesForAverage > 0)
+         if (dmdList[i].minutesForAverage == 0)
+            break;
+         
+#if defined(USE_OPENCL) || defined(USE_METAL)
+         if (dmdList[i].gpuFactorsPerSecond > 0 && id_FPSTarget == 0.0 && id_SPFTarget == 0.0)
          {
-            if (dmdList[i].factorsPerSecond > 0 && id_FPSTarget == 0.0 && id_SPFTarget == 0.0)
-            {
-               id_FPSTarget = (double) dmdList[i].factorsPerSecond;     
-               
-               // At this time FactorApp only supports 1 minute averages for factors per second.
-               // We won't change it because FactorApp won't work correctly if ii_MinutesForStatus 
-               // is modified when computing factors per second.
-            }
-
-            if (dmdList[i].secodsPerFactor > 0 && id_SPFTarget == 0.0 && id_FPSTarget == 0.0)
-            {
-               id_SPFTarget = (double) dmdList[i].secodsPerFactor;
-               
-               if (ii_MinutesForStatus == MAX_FACTOR_REPORT_COUNT)
-                  ii_MinutesForStatus = dmdList[i].minutesForAverage;
-            }
+            id_FPSTarget = (double) dmdList[i].gpuFactorsPerSecond;
+            
+            // At this time FactorApp only supports 1 minute averages for factors per second.
+            // We won't change it because FactorApp won't work correctly if ii_MinutesForStatus 
+            // is modified when computing factors per second.
          }
+
+         if (dmdList[i].gpuSecondsPerFactor > 0 && id_SPFTarget == 0.0 && id_FPSTarget == 0.0)
+         {
+            id_SPFTarget = (double) dmdList[i].gpuSecondsPerFactor;
+            
+            if (ii_MinutesForStatus == MAX_FACTOR_REPORT_COUNT)
+               ii_MinutesForStatus = dmdList[i].minutesForAverage;
+         }
+#endif
+         if (dmdList[i].cpuFactorsPerSecond > 0 && id_FPSTarget == 0.0 && id_SPFTarget == 0.0)
+         {
+            id_FPSTarget = (double) dmdList[i].cpuFactorsPerSecond;
+            
+            // At this time FactorApp only supports 1 minute averages for factors per second.
+            // We won't change it because FactorApp won't work correctly if ii_MinutesForStatus 
+            // is modified when computing factors per second.
+         }
+
+         if (dmdList[i].cpuSecondsPerFactor > 0 && id_SPFTarget == 0.0 && id_FPSTarget == 0.0)
+         {
+            id_SPFTarget = (double) dmdList[i].cpuSecondsPerFactor;
+            
+            if (ii_MinutesForStatus == MAX_FACTOR_REPORT_COUNT)
+               ii_MinutesForStatus = dmdList[i].minutesForAverage;
+         }
+
+         break;
       }
    }
 
@@ -788,144 +807,9 @@ bool  DMDivisorApp::PostSieveHook(void)
    if (!ib_TestTerms)
       return true;
    
-   time_t   lastCheckPointTime;
-   time_t   startTime, currentTime, estimatedFinishTime;
-   uint64_t kEvaluated = 0, kTested = 0;
-   uint32_t factorsFound = 0;
-   uint64_t kTestedPerSecond;
-   uint32_t kSecondsPerTest;
-   double   percentCompleted;
-   double   percentTermsRequiringTest;
-   FILE    *fPtr;
-   mpz_t    rem, mTwo, mMp, mMpPlus1, kTemp, factor;
-   char     finishTimeBuffer[40];
-   struct tm   *finish_tm;
-
-   WriteToConsole(COT_OTHER, "Starting Double-Mesenne divisibility checking");
-
-   lastCheckPointTime = startTime = currentTime = time(NULL);
-            
-   mpz_init(rem);
-   mpz_init(mTwo);
-   mpz_init(mMp);
-   mpz_init(mMpPlus1);
-   mpz_init(kTemp);
-   mpz_init(factor);
+   DMDivisorTester *tester = new DMDivisorTester(this, ii_N, il_MinK, il_MaxK, il_TermsMinK, il_TermCount);
    
-   mpz_set_ui(mMpPlus1, 2);
-   mpz_pow_ui(mMpPlus1, mMpPlus1, ii_N);
-   mpz_sub_ui(mMp, mMpPlus1, 1);
-   mpz_set_ui(mTwo, 2);
+   tester->TestTerms(iv_MMPTermsKm40, iv_MMPTermsKm41);
 
-   for (uint64_t k=il_MinK; k<=il_MaxK; k++)
-   {
-      kEvaluated++;
-      
-      uint64_t km4 = k % 4;
-
-      if (km4 > 1)
-         continue;
-
-      uint64_t bit = BIT_K(k);
-      uint64_t idx = IDX_K(k); 
-
-      if (km4 == 0 && !iv_MMPTermsKm40[idx][bit])
-         continue;
-
-      if (km4 == 1 && !iv_MMPTermsKm41[idx][bit])
-         continue;
-
-      currentTime = time(NULL);
-      kTested++;
-      
-#ifdef WIN32
-      // Even though built with 64-bit limbs, mpz_set_ui doesn't
-      // populate kTemp correctly when k > 32 bits.
-      mpz_set_ui(kTemp, k >> 32);
-      mpz_mul_2exp(kTemp, kTemp, 32);
-      mpz_add_ui(kTemp, kTemp, k & (0xffffffff));
-#else
-      mpz_set_ui(kTemp, k);
-#endif
-
-      mpz_mul(factor, kTemp, mMp);
-      mpz_mul_ui(factor, factor, 2);
-      mpz_add_ui(factor, factor, 1);
-
-      // Compute 2^(2^n) % factor.  If == 2, then we have a factor of 2^(2^n-1)-1.
-      mpz_powm(rem, mTwo, mMpPlus1, factor);
-
-      if (mpz_cmp_ui(rem, 2) == 0)
-      {
-         factorsFound++;
-         WriteToConsole(COT_OTHER, "Found factor 2*%" PRIu64"*(2^%u-1)+1 of 2^(2^%u-1)-1", k, ii_N, ii_N);
-         
-         fPtr = fopen("dm_factors.txt", "a+");
-         fprintf(fPtr, "Found factor 2*%" PRIu64"*(2^%u-1)+1 of 2^(2^%u-1)-1\n", k, ii_N, ii_N);
-         fclose(fPtr);
-      }
-
-      // Report once every 10 seconds.
-      if (currentTime >= lastCheckPointTime + 10)
-      {            
-         percentCompleted = ((double) (k - il_MinK)) / ((double) (il_MaxK - il_MinK));
-
-         percentTermsRequiringTest = (100.0 * (double) kTested) / (double) kEvaluated;
-         
-         kTestedPerSecond = kTested / (currentTime - startTime);
-         
-         estimatedFinishTime = startTime + (currentTime - startTime)/percentCompleted;
-         finish_tm = localtime(&estimatedFinishTime);
-         strftime(finishTimeBuffer, sizeof(finishTimeBuffer), "%Y-%m-%d %H:%M", finish_tm);
-         
-         if (kTestedPerSecond >= 1)
-            WriteToConsole(COT_SIEVE, " Tested %5.2f pct of range at %" PRIu64" tests per second (%4.2f pct of all k after sieving) ETC %s", 
-                           percentCompleted * 100.0, kTestedPerSecond, percentTermsRequiringTest, finishTimeBuffer);
-         else 
-         {
-            kSecondsPerTest = (currentTime - startTime) / kTested;
-
-            WriteToConsole(COT_SIEVE, " Tested %5.2f pct of range at %u seconds per test (%4.2f pct of all k after sieving) ETC %s", 
-                           percentCompleted * 100.0, kSecondsPerTest, percentTermsRequiringTest, finishTimeBuffer);
-         }
-
-         lastCheckPointTime = currentTime;
-      }
-   }
-
-   mpz_clear(rem);
-   mpz_clear(mTwo);
-   mpz_clear(mMp);
-   mpz_clear(mMpPlus1);
-   mpz_clear(kTemp);
-   mpz_clear(factor);
-   
-   if (il_TermCount != kTested)
-      FatalError("Expected to test %" PRIu64" terms, but tested %" PRIu64" terms                                                  ", il_TermCount, kTested);
-
-
-   WriteToLog("Double-Mersenne divisibility check for 2^(2^%u-1)-1 finished. %u factors found", ii_N, factorsFound);
-   
-   percentTermsRequiringTest = (100.0 * (double) kTested) / (double) kEvaluated;
-   
-   if (currentTime > startTime)
-   {
-      kTestedPerSecond = kTested / (currentTime - startTime);
-   
-      if (kTestedPerSecond >= 1)
-         WriteToConsole(COT_SIEVE, "Tested %" PRIu64" terms for divisilibity at %" PRIu64" tests per second (%4.2f pct of all k after sieving)                ", 
-                        kTested, kTestedPerSecond, percentTermsRequiringTest);
-      else 
-      {
-         kSecondsPerTest = (currentTime - startTime) / kTested;
-               
-         WriteToConsole(COT_SIEVE, "Tested %" PRIu64" terms for divisilibity at %u seconds per test (%4.2f pct of all k after sieving)                ", 
-                        kTested, kSecondsPerTest, percentTermsRequiringTest);
-      }
-   }
-
-   WriteToConsole(COT_OTHER, "Double-Mersenne divisibility checking completed in %" PRIu64" seconds.  %u factors found                                ",
-                  (currentTime - startTime), factorsFound);
-   
    return true;
 }
