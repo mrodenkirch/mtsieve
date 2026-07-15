@@ -38,7 +38,9 @@ private:
 #if defined(USE_OPENCL) || defined(USE_METAL)
    uint32_t TestWithGpu(std::vector<std::vector<bool>> km40, std::vector<std::vector<bool>> km41, uint64_t &termsEvaluated, uint64_t &termsTested);
    
-   uint32_t CheckForGpuFactor(uint32_t workGroupSize, uint32_t vectorSize, uint32_t *bufferIn, uint32_t termsAccumulated);
+   void     VerifyGpuCalculations(uint32_t *bufferIn, uint32_t termsAccumulated);
+   
+   uint32_t CheckForGpuFactor(uint32_t *bufferIn, uint32_t termsAccumulated);
    
    void     dmm_init(void);
    void     dmm_next(uint64_t k);

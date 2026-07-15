@@ -260,7 +260,10 @@ uint32_t  DMDivisorTester::TestWithGpu(std::vector<std::vector<bool>> km40, std:
       {
          theKernel->Execute(workSize);
 
-         factorsFound += CheckForGpuFactor(workSize, vectorSize, bufferOut, termsAccumulated);
+         if (ip_DMDivisorApp->VerifyGpuCalculations())
+            VerifyGpuCalculations(bufferOut, termsAccumulated);
+
+         factorsFound += CheckForGpuFactor(bufferOut, termsAccumulated);
 
          currentTime = time(NULL);
 
@@ -280,9 +283,12 @@ uint32_t  DMDivisorTester::TestWithGpu(std::vector<std::vector<bool>> km40, std:
 
    if (termsAccumulated > 0)
    {
-      theKernel->Execute(theKernel->GetWorkGroupSize());
+      theKernel->Execute(workSize);
       
-      factorsFound += CheckForGpuFactor(workSize, vectorSize, bufferOut, termsAccumulated);
+      if (ip_DMDivisorApp->VerifyGpuCalculations())
+         VerifyGpuCalculations(bufferOut, termsAccumulated);
+         
+      factorsFound += CheckForGpuFactor(bufferOut, termsAccumulated);
    }
 
    xfree(dmm);
@@ -409,10 +415,12 @@ void  DMDivisorTester::dmm_mget_stride(mpz_t r, uint32_t *a, unsigned len_a, uns
    }
 }
 
-uint32_t DMDivisorTester::CheckForGpuFactor(uint32_t workSize, uint32_t vectorSize, uint32_t *bufferOut, uint32_t termsAccumulated)
+void  DMDivisorTester::VerifyGpuCalculations(uint32_t *bufferOut, uint32_t termsAccumulated)
 {
-   uint32_t factorsFound = 0, kIdx = 0;
    mpz_t    temp1, temp2, temp3, temp4, kTemp, rTemp, bTemp;
+   char     buffer1[40], buffer2[40];
+   uint32_t vectorSize = ip_DMDivisorApp->GetVectorSize();
+   uint32_t termInVector = 0;
 
    srand(time(NULL));
    
@@ -426,131 +434,161 @@ uint32_t DMDivisorTester::CheckForGpuFactor(uint32_t workSize, uint32_t vectorSi
    mpz_init(rTemp);
    mpz_init(bTemp);
 
-   for (uint32_t j = 0; j < workSize; j++)
+   uint32_t *ptr_tmp = bufferOut;
+   
+   for (uint32_t kIdx=0; kIdx<termsAccumulated; kIdx++)
    {
-      uint32_t *ptr_tmp = bufferOut + j * vectorSize * (dmm->len_q + K_LENGTH + 2);
-
-      for (uint32_t i = 0; i < vectorSize; i++)
-      {
-         uint32_t status = ptr_tmp[i + vectorSize * (dmm->len_q + K_LENGTH)];
-         uint32_t mark = ptr_tmp[i + vectorSize * (dmm->len_q + K_LENGTH + 1)];
-
-         // Sanity check
-         if (mark != FOOL_MARK)
-         {
-            printf("\nIteration %u/%u status = 0x%" PRIu32 " mark=0x%" PRIx32 "\n", i, j, status, mark);
-            
-            // junk seen , display the start of result buffer
-            for (uint32_t k = 0; k < dmm->len_q && k < dmm->len_tmp && k < 25; k++)
-            {
-               // should be 2^MP-2 % q in montgomery form
-               printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-            }
-            printf(" .... \n");
-            for (uint32_t k = dmm->len_q; k < dmm->len_q + K_LENGTH; k++)
-            {
-               // should be b from modulus (b+1)<<s-b
-               printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-            }
-            printf(" .... \n");
-            for (uint32_t k = dmm->len_q + K_LENGTH; k < dmm->len_q + K_LENGTH + 2; k++)
-            {
-               // should be status and 0xaa55aa55
-               printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-            }
-            printf(" .... \n");
-            FatalError("junk found in output buffer");
-         }
-         
-         // Randonmly test 1 in every 256 results
-         //if ((rand() % 0xff) == 1)
-         {
 #ifdef WIN32
-            // Even though built with 64-bit limbs, mpz_set_ui doesn't
-            // populate kTemp correctly when k > 32 bits.
-            mpz_set_ui(kTemp, il_k[kIdx] >> 32);
-            mpz_mul_2exp(kTemp, kTemp, 32);
-            mpz_add_ui(kTemp, kTemp, il_k[kIdx] & (0xffffffff));
+      // Even though built with 64-bit limbs, mpz_set_ui doesn't
+      // populate kTemp correctly when k > 32 bits.
+      mpz_set_ui(kTemp, il_k[kIdx] >> 32);
+      mpz_mul_2exp(kTemp, kTemp, 32);
+      mpz_add_ui(kTemp, kTemp, il_k[kIdx] & (0xffffffff));
 #else
-            mpz_set_ui(kTemp, il_k[kIdx]);
+      mpz_set_ui(kTemp, il_k[kIdx]);
 #endif
 
-            // rebuild the modulus
-            mpz_mul_2exp(temp3, kTemp, ii_N);
-            mpz_sub(temp3, temp3, kTemp);  // Mp * k
-            mpz_add(temp3, temp3, temp3); // 2 * Mp * k
-            mpz_add_ui(temp3, temp3, 1);     // q = 1 + 2 * Mp * k
+      // rebuild the modulus
+      mpz_mul_2exp(temp3, kTemp, ii_N);
+      mpz_sub(temp3, temp3, kTemp);  // Mp * k
+      mpz_add(temp3, temp3, temp3); // 2 * Mp * k
+      mpz_add_ui(temp3, temp3, 1);     // q = 1 + 2 * Mp * k
 
-            // recompute 2^(2^Mp)-2 mod q
-            mpz_powm(temp4, temp1, temp2, temp3);
-            mpz_sub_ui(temp4, temp4, 2);
-            mpz_mod(temp4, temp4, temp3);
-            
-            // get GPU output
-            dmm_mget_stride(rTemp, &ptr_tmp[i], dmm->len_q, vectorSize); // exponentiation output data
-            dmm_mget_stride(bTemp, &ptr_tmp[i + vectorSize * dmm->len_q], K_LENGTH, vectorSize); // output b
+      // recompute 2^(2^Mp)-2 mod q
+      mpz_powm(temp4, temp1, temp2, temp3);
+      mpz_sub_ui(temp4, temp4, 2);
+      mpz_mod(temp4, temp4, temp3);
+      
+      // get GPU output
+      dmm_mget_stride(rTemp, &ptr_tmp[termInVector], dmm->len_q, vectorSize); // exponentiation output data
+      dmm_mget_stride(bTemp, &ptr_tmp[termInVector + vectorSize * dmm->len_q], K_LENGTH, vectorSize); // output b
 
-            // convert from montgomery r = (r * a^2) % q
-            mpz_add_ui(bTemp, bTemp, 1); // a = b + 1 with q = (a << s) - b
+      // convert from montgomery r = (r * a^2) % q
+      mpz_add_ui(bTemp, bTemp, 1); // a = b + 1 with q = (a << s) - b
 
-            mpz_mul(rTemp, rTemp, bTemp);
-            mpz_mul(rTemp, rTemp, bTemp);
-            mpz_mod(rTemp, rTemp, temp3);
+      mpz_mul(rTemp, rTemp, bTemp);
+      mpz_mul(rTemp, rTemp, bTemp);
+      mpz_mod(rTemp, rTemp, temp3);
+      
+      mpz_div_2exp(bTemp, bTemp, 1);
+      gmp_sprintf(buffer1, "%Zd", bTemp);
+      sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
 
-            // compare GPU output  and calculations
-            if (mpz_cmp(rTemp, temp4) != 0)
-            {
-               printf("\nCalculation doesn't match at iteration %u/%u %u %u\n", i, j,  kIdx, termsAccumulated);
-               gmp_printf("k        : %Zd\n", kTemp);
-               gmp_printf("Computed : %Zd\n", rTemp);
-               gmp_printf("Expected : %Zd\n", temp4);
+      if (strcmp(buffer1, buffer2) != 0)
+         FatalError("Was expecting k = %s, but extracted %s\n", buffer2, buffer1);
 
-               for (uint32_t k = 0; k < dmm->len_q; k++)
-               {
-                   // should be 2^MP-2 % q in montgomery form
-                   printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-               }
-               printf(" .... \n");
-               for (uint32_t k = dmm->len_q; k < dmm->len_q + K_LENGTH; k++)
-               {
-                   // should be b from modulus (b+1)<<s-b
-                   printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-               }
-               printf(" .... \n");
-               for (uint32_t k = dmm->len_q + K_LENGTH; k < dmm->len_q + K_LENGTH + 2; k++)
-               {
-                   // should be status and 0xaa55aa55
-                   printf("%8.8" PRIx32 " ", ptr_tmp[i + k * vectorSize]);
-               }
-               printf(" .... \n");
-               FatalError("Non-matching calculation");
-            }
-         }
-         
-         if (status == 0)
+      // compare GPU output  and calculations
+      if (mpz_cmp(rTemp, temp4) != 0)
+      {
+         printf("\nCalculation doesn't match at iteration %u of %u\n",  kIdx, termsAccumulated);
+         gmp_printf("k        : %Zd\n", kTemp);
+         gmp_printf("Computed : %Zd\n", rTemp);
+         gmp_printf("Expected : %Zd\n", temp4);
+
+         printf("2^m-1 : ");
+         for (uint32_t k = 0; k < dmm->len_q; k++)
          {
-            char buffer1[50], buffer2[50];
-            
-            // rebuild k = (b + 1) / 2
-            dmm_mget_stride(tmp1, &ptr_tmp[i + vectorSize * dmm->len_q], K_LENGTH, vectorSize);
-            mpz_add_ui(tmp2, tmp1, 1);
-            mpz_div_2exp(tmp2, tmp2, 1);
-            gmp_sprintf(buffer1, "%Zd", tmp2);
-            sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
-
-            if (strcmp(buffer1, buffer2) != 0)
-               FatalError("What happened to k");
-
-            factorsFound++;
-            ip_DMDivisorApp->WriteToConsole(COT_OTHER, "Found factor 2*%s*(2^%u-1)+1 of 2^(2^%u-1)-1", buffer1, ii_N, ii_N);
-            
-            FILE *fPtr = fopen("dm_factors.txt", "a+");
-            fprintf(fPtr, "Found factor 2*%s*(2^%u-1)+1 of 2^(2^%u-1)-1\n", buffer1, ii_N, ii_N);
-            fclose(fPtr);
+             // should be 2^MP-2 % q in montgomery form
+             printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
          }
-         
-         kIdx++;
+         printf("\nb     :");
+         for (uint32_t k = dmm->len_q; k < dmm->len_q + K_LENGTH; k++)
+         {
+             // should be b from modulus (b+1)<<s-b
+             printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
+         }
+         printf("\n");
+         FatalError("Non-matching calculation");
       }
+
+      if (++termInVector == vectorSize)
+      {
+         ptr_tmp += vectorSize * (dmm->len_q + K_LENGTH + 2);
+         termInVector = 0;
+      }
+   }
+
+   mpz_clear(temp1);
+   mpz_clear(temp2);   
+   mpz_clear(temp3);
+   mpz_clear(temp4);
+   mpz_clear(kTemp);
+   mpz_clear(rTemp);
+   mpz_clear(bTemp);
+}
+
+uint32_t DMDivisorTester::CheckForGpuFactor(uint32_t *bufferOut, uint32_t termsAccumulated)
+{
+   uint32_t factorsFound = 0;
+   uint32_t vectorSize = ip_DMDivisorApp->GetVectorSize();
+   uint32_t termInVector = 0;
+
+   srand(time(NULL));
+   
+
+   uint32_t *ptr_tmp = bufferOut;
+   
+   for (uint32_t kIdx=0; kIdx<termsAccumulated; kIdx++)
+   {
+      uint32_t status = ptr_tmp[termInVector + vectorSize * (dmm->len_q + K_LENGTH)];
+      uint32_t mark = ptr_tmp[termInVector + vectorSize * (dmm->len_q + K_LENGTH + 1)];
+
+      // Sanity check
+      if (mark != FOOL_MARK)
+      {
+         printf("\nIteration %u of %u status = 0x%" PRIu32 " mark=0x%" PRIx32 "\n", kIdx, termsAccumulated, status, mark);
+         
+         // junk seen , display the start of result buffer
+         for (uint32_t k = 0; k < dmm->len_q && k < dmm->len_tmp && k < 25; k++)
+         {
+            // should be 2^MP-2 % q in montgomery form
+            printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
+         }
+         printf(" .... \n");
+         for (uint32_t k = dmm->len_q; k < dmm->len_q + K_LENGTH; k++)
+         {
+            // should be b from modulus (b+1)<<s-b
+            printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
+         }
+         printf(" .... \n");
+         for (uint32_t k = dmm->len_q + K_LENGTH; k < dmm->len_q + K_LENGTH + 2; k++)
+         {
+            // should be status and 0xaa55aa55
+            printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
+         }
+         printf(" .... \n");
+         FatalError("junk found in output buffer");
+      }
+      
+      if (status == 0)
+      {
+         char buffer1[50], buffer2[50];
+         
+         // rebuild k = (b + 1) / 2
+         dmm_mget_stride(tmp1, &ptr_tmp[termInVector + vectorSize * dmm->len_q], K_LENGTH, vectorSize);
+         mpz_add_ui(tmp2, tmp1, 1);
+         mpz_div_2exp(tmp2, tmp2, 1);
+         gmp_sprintf(buffer1, "%Zd", tmp2);
+
+         sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
+
+         if (strcmp(buffer1, buffer2) != 0)
+            FatalError("Was expecting k = %s, but extracted %s\n", buffer2, buffer1);
+
+         factorsFound++;
+         ip_DMDivisorApp->WriteToConsole(COT_OTHER, "Found factor 2*%s*(2^%u-1)+1 of 2^(2^%u-1)-1", buffer1, ii_N, ii_N);
+         
+         FILE *fPtr = fopen("dm_factors.txt", "a+");
+         fprintf(fPtr, "Found factor 2*%s*(2^%u-1)+1 of 2^(2^%u-1)-1\n", buffer1, ii_N, ii_N);
+         fclose(fPtr);
+      }
+
+      if (++termInVector == vectorSize)
+      {
+         ptr_tmp += vectorSize * (dmm->len_q + K_LENGTH + 2);
+         termInVector = 0;
+      }
+
    }
 
    return factorsFound;

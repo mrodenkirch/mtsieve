@@ -51,6 +51,7 @@ public:
    uint32_t          GetN(void) { return ii_N; };
    uint32_t          GetMaxGpuFactors(void) { return ii_MaxGpuFactors; };
    uint32_t          GetVectorSize(void) { return ii_VectorSize; };
+   uint32_t          VerifyGpuCalculations(void) { return ib_VerifyGpuCalculations; };
    
    void              ReportFactor(uint64_t theFactor, uint64_t k, bool verifyFactor);
 
@@ -88,6 +89,8 @@ private:
    bool              ib_WriteWhenDone;
    uint32_t          ii_MaxGpuFactors;
    uint32_t          ii_VectorSize;
+   bool              ib_VerifyGpuCalculations;
+   ;
 };
 
 #endif

@@ -129,12 +129,26 @@ OpenCLKernel::OpenCLKernel(GpuDevice *device, const char *kernelName, const char
    computeUnits = ip_OpenCLDevice->GetMaxComputeUnits();
 
    ii_WorkGroupSize = computeUnits * ii_KernelWorkGroupSize;
+   
+   ie_EventKernel = clCreateUserEvent(ip_OpenCLDevice->GetContext(), &status);
+   OpenCLErrorChecker::ExitIfError("clCreateUserEvent", status, "kernelName: %s  create user event", kernelName);
+   
+   ie_EventWrite = clCreateUserEvent(ip_OpenCLDevice->GetContext(), &status);
+   OpenCLErrorChecker::ExitIfError("clCreateUserEvent", status, "kernelName: %s  create user event", kernelName);
+   
+   ie_EventRead = clCreateUserEvent(ip_OpenCLDevice->GetContext(), &status);
+   OpenCLErrorChecker::ExitIfError("clCreateUserEvent", status, "kernelName: %s  create user event", kernelName);
 }
 
 OpenCLKernel::~OpenCLKernel(void)
 {
    ka_t      *ka;
    uint32_t   aa;
+   
+   clReleaseEvent(ie_EventKernel);
+   clReleaseEvent(ie_EventWrite);
+   clReleaseEvent(ie_EventRead);
+
    
    clReleaseKernel(im_OpenCLKernel);
    clReleaseProgram(im_Program);
@@ -288,7 +302,7 @@ void OpenCLKernel::Execute(uint32_t workSize)
 
    globalWorkGroupSize[0] = workSize;
 
-   status = clEnqueueNDRangeKernel(im_CommandQueue, im_OpenCLKernel, 1, NULL, globalWorkGroupSize, NULL, 0, NULL, NULL);
+   status = clEnqueueNDRangeKernel(im_CommandQueue, im_OpenCLKernel, 1, NULL, globalWorkGroupSize, NULL, 1, &ie_EventWrite, &ie_EventKernel);
 
    OpenCLErrorChecker::ExitIfError("clEnqueueNDRangeOpenCLKernel", status, "kernelName: %s  globalworksize %u  privatememsize %u", 
                              is_KernelName.c_str(), (uint32_t) globalWorkGroupSize[0], (uint32_t) ii_PrivateMemorySize);
@@ -319,7 +333,7 @@ void OpenCLKernel::SetGPUInput(void)
       if (ka->memFlags == CL_MEM_WRITE_ONLY)
          continue;
       
-      status = clEnqueueWriteBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 0, NULL, NULL);
+      status = clEnqueueWriteBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 0, NULL, &ie_EventWrite);
 
       OpenCLErrorChecker::ExitIfError("clEnqueueWriteBuffer", status, "argument: %s", ka->name);
    }
@@ -338,8 +352,10 @@ void OpenCLKernel::GetGPUOutput(void)
       if (ka->memFlags == CL_MEM_READ_ONLY)
          continue;
            
-      status = clEnqueueReadBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 0, NULL, NULL);
+      status = clEnqueueReadBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 1, &ie_EventKernel, &ie_EventRead);
 
       OpenCLErrorChecker::ExitIfError("clEnqueueReadBuffer", status, "argument: %s", ka->name);
+
+      clWaitForEvents(1, &ie_EventRead);
    }
 }

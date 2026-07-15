@@ -74,6 +74,9 @@ private:
    cl_program        im_Program;
    cl_kernel         im_OpenCLKernel;
    cl_command_queue  im_CommandQueue;
+   cl_event          ie_EventKernel;
+   cl_event          ie_EventWrite;
+   cl_event          ie_EventRead;
 
    uint64_t          il_DeviceGlobalMemorySize;
    uint64_t          il_DeviceMaxMemAllocSize;
