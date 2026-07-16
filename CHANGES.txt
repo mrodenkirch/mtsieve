@@ -17,6 +17,16 @@
       -n, -W, and -V impact GPU memory requirements.  If too much memory is needed then you will get an
       "out of resources" error when the terms are tested.
 
+   gcwsieve/gcwsievecl : 1.6.1
+      Add support for dual forms.  Use the -z switch.
+
+   afsieve/afsievecl: 1.2.1
+      Removed x86 ASM.
+      Added vectorized code to the GPU.
+
+   fkbnsieve: 1.6.
+      Fixed an issue removing add/event terms when min c < 0.
+
 2.6.9 - January 22, 2026
    framework:
       Add message to the log if the program is stopped upon reaching desired removal rate.

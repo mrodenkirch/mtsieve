@@ -83,7 +83,7 @@ void  TwinWorker::TestMiniPrimeChunk(uint64_t *miniPrimeChunk)
 
 void  TwinWorker::TestSmallB(void)
 {
-   uint64_t p1 = 0, p2, p3, p4;
+   uint64_t p1 = 0, p2 = 0, p3 = 0, p4 = 0;
    uint64_t k1, k2, k3, k4, ks[4];
    uint64_t maxPrime = ip_App->GetMaxPrime();
    int32_t  svb = 0;

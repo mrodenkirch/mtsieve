@@ -16,7 +16,7 @@
 #include "../core/MpArith.h"
 
 #define APP_NAME        "fkbnsieve"
-#define APP_VERSION     "1.6.4"
+#define APP_VERSION     "1.6.5"
 
 // This is declared in App.h, but implemented here.  This means that App.h
 // can remain unchanged if using the mtsieve framework for other applications.
@@ -124,7 +124,7 @@ void FixedKBNApp::ValidateOptions(void)
 
       if ((il_K & 1) && (ii_Base & 1))
       {
-         uint64_t c = il_MinC;
+         int64_t c = il_MinC;
          
          // Remove all c that are odd if both k and b are odd since k*b^n+c will be divisible by 2.
          if (!(c & 1))
@@ -138,7 +138,7 @@ void FixedKBNApp::ValidateOptions(void)
       }
       else
       {
-         uint64_t c = il_MinC;
+         int64_t c = il_MinC;
          
          // Remove all c that are even if both k and b are even since k*b^n+c will be divisible by 2.
          if (c & 1)
