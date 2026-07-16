@@ -124,6 +124,7 @@ DMDivisorApp::DMDivisorApp() : FactorApp()
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
    ii_MaxGpuFactors = GetGpuWorkGroups() * 1000;
+   ii_WorkGroups = 100;
    ii_VectorSize = 4;
    ib_VerifyGpuCalculations = false;
 #endif
@@ -142,7 +143,8 @@ void DMDivisorApp::Help(void)
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
    printf("-M --maxfactors=M     Max number of factors to support per GPU worker chunk (default %u)\n", ii_MaxGpuFactors);
-   printf("-V --vectorsize=V     When using -x, the number of elements per vector (1, 2, 4, 8, 16) (default %u)\n", ii_VectorSize);
+   printf("-W --workgroups=W     When using -x, the number of work groups per kernel execution (default %u)\n", ii_WorkGroups);
+   printf("-V --vectorsize=V     When using -x, the number of elements per vector (2, 4, 8, 16) (default %u)\n", ii_VectorSize);
    printf("-X --verifygpu        Verifies that the GPU is computing results correctly\n");
 #endif
 }
@@ -161,9 +163,10 @@ void  DMDivisorApp::AddCommandLineOptions(std::string &shortOpts, struct option 
    AppendLongOpt(longOpts, "writewhendone",     no_argument,       0, 'y');
    
 #if defined(USE_OPENCL) || defined(USE_METAL)
-   shortOpts += "M:V:X";
+   shortOpts += "M:W:V:X";
    
    AppendLongOpt(longOpts, "maxfactors",        required_argument, 0, 'M');
+   AppendLongOpt(longOpts, "workgroups",        required_argument, 0, 'W');
    AppendLongOpt(longOpts, "vectorsize",        required_argument, 0, 'V');
    AppendLongOpt(longOpts, "verifygpu",         required_argument, 0, 'X');
 #endif
@@ -218,10 +221,14 @@ parse_t DMDivisorApp::ParseOption(int opt, char *arg, const char *source)
          status = Parser::Parse(arg, 1, 100000000, ii_MaxGpuFactors);
          break;
          
+      case 'W':
+         status = Parser::Parse(arg, 1, 100000000, ii_WorkGroups);
+         break;
+         
       case 'V':
          status = Parser::Parse(arg, 1, 32, ii_VectorSize);
 
-         if (ii_VectorSize != 1 && ii_VectorSize != 2 && ii_VectorSize != 4 && ii_VectorSize != 8 && ii_VectorSize != 16)
+         if (ii_VectorSize != 2 && ii_VectorSize != 4 && ii_VectorSize != 8 && ii_VectorSize != 16)
             status = P_FAILURE;
          break;
          

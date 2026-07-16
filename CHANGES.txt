@@ -1,3 +1,22 @@
+2.7.0 - July 16, 2026
+   framework:
+      For OpenCL programs, replace CL_KERNEL_WORK_GROUP_SIZE with CL_DEVICE_MAX_WORK_GROUP_SIZE
+      as the former is deprecated.  The number of work groups for the sieving kernel execution 
+      is computed as:
+         CL_DEVICE_MAX_WORK_GROUP_SIZE * CL_DEVICE_MAX_COMPUTE_UNITS * (value of -g parameter)
+
+   dmdsieve/dmdsievecl: 2.0.0
+      Add logic to test k for DM divisibility in the GPU.  This is limited to n >= 521 and n <= 110503.
+      To support this change, -W, -V, and -X where added.  These are only used with -x:
+         -W is the number of work groups.  The number of terms tested per testing kernel execution is:
+            CL_DEVICE_MAX_WORK_GROUP_SIZE * (value of -V parameter) * (value of -W parameter)
+         -V is the vector length, which must be 2, 4, 8, or 16.  4 is the default.
+         -X will trigger CPU verification of the calcalation done by the GPU.  Since this validates all k that
+            survive sieving, it will greatly slow down the program.  It is intended for testing of the program
+            on a few ranges before removing it.
+      -n, -W, and -V impact GPU memory requirements.  If too much memory is needed then you will get an
+      "out of resources" error when the terms are tested.
+
 2.6.9 - January 22, 2026
    framework:
       Add message to the log if the program is stopped upon reaching desired removal rate.

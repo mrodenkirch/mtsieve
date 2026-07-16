@@ -53,6 +53,7 @@ public:
    // This adds an argument to the OpenCLKernel for memory that the GPU will write to
    // but that the CPU will only read.
    void      *AddGpuArgument(const char *name, uint32_t size, uint32_t count);
+   void      *AddGpuArgument(const char *name, uint32_t size, uint32_t count, void *cpuMemory);
    
    // This adds an argument to the OpenCLKernel for memory that bot the CPU and GPU
    // can read and write.
@@ -85,8 +86,6 @@ private:
    uint32_t          ii_WorkGroupSizeMultiple;
    uint32_t          ii_LocalMemorySize;
    uint32_t          ii_PrivateMemorySize;
-
-   size_t            ii_KernelWorkGroupSize;
    
    uint32_t          ii_ArgumentCount;
    ka_t             *ip_KernelArguments;

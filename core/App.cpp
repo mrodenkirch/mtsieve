@@ -446,10 +446,9 @@ void  App::Run(void)
 
       Sieve();
       
+      DeleteWorkers();
+         
       isDone = PostSieveHook();
-
-      if (!isDone)
-         DeleteWorkers();
    } while (!isDone);
 }
 
@@ -718,6 +717,8 @@ void  App::DeleteWorkers(void)
       ip_Workers[ii]->CleanUp();
 
       delete ip_Workers[ii];
+      
+      ip_Workers[ii] = NULL;
    }
 }
 

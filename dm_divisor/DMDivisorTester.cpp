@@ -185,16 +185,20 @@ uint32_t  DMDivisorTester::TestWithGpu(std::vector<std::vector<bool>> km40, std:
    
    // workSize = optimal number of elements per work group times number of work groups
    // This is multiplied by the vectorSize to compute the number of primes we accumulate before executing the kernel
-   workSize = theKernel->GetWorkGroupSize() * ip_DMDivisorApp->GetGpuWorkGroups();
+   workSize = theKernel->GetDeviceMaxWorkGroupSize() * ip_DMDivisorApp->GetWorkGroups();
    primesPerKernelExecution = workSize * vectorSize;
    
-   ip_DMDivisorApp->WriteToConsole(COT_OTHER, "%u terms tested per kernel in the GPU", primesPerKernelExecution);
+   ip_DMDivisorApp->WriteToConsole(COT_OTHER, "%u terms tested per kernel", primesPerKernelExecution);
    
-   uint32_t elementsInBuffer = (vectorSize * (dmm->len_q + K_LENGTH + 2)) * workSize;
-   uint32_t elementsInScratch = (vectorSize * dmm->len_tmp) * workSize;
+   uint32_t elementsInBuffer = primesPerKernelExecution * (dmm->len_q + K_LENGTH + 2);
+   uint32_t elementsInScratch = primesPerKernelExecution * dmm->len_tmp;
+
+   //printf("%u %u\n", dmm->len_q, dmm->len_tmp);
+   //printf("%u %u %u\n", theKernel->GetDeviceMaxWorkGroupSize(), ip_DMDivisorApp->GetWorkGroups(), vectorSize);
+   //printf("%u %u %u\n", primesPerKernelExecution, elementsInBuffer, elementsInScratch);
    
    bufferIn = (uint32_t *) theKernel->AddCpuArgument("bufferIn", sizeof(uint32_t), elementsInBuffer);
-   bufferOut = (uint32_t *) theKernel->AddGpuArgument("bufferOut", sizeof(uint32_t), elementsInBuffer);
+   bufferOut = (uint32_t *) theKernel->AddGpuArgument("bufferOut", sizeof(uint32_t), elementsInBuffer, bufferIn);
    scratch = (uint32_t *) theKernel->AddSharedArgument("bufferOut", sizeof(uint32_t), elementsInScratch);
    
    il_k = (uint64_t *) xmalloc(primesPerKernelExecution, sizeof(dmm_gmp_t), "k");

@@ -25,6 +25,7 @@ OpenCLKernel::OpenCLKernel(GpuDevice *device, const char *kernelName, const char
    cl_ulong  deviceMaxMemAllocSize;
    cl_ulong  deviceLocalMemorySize;
    cl_ulong  deviceMaxConstantBufferSize;
+   cl_ulong  deviceMaxWorkGroupSize;
    cl_ulong  localMemorySize;
    cl_ulong  privateMemorySize;
    char     *tempSource;
@@ -98,13 +99,12 @@ OpenCLKernel::OpenCLKernel(GpuDevice *device, const char *kernelName, const char
    status = clGetDeviceInfo(ip_OpenCLDevice->GetDeviceId(), CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE, sizeof(deviceMaxConstantBufferSize), &deviceMaxConstantBufferSize, NULL);
    OpenCLErrorChecker::ExitIfError("clGetDeviceInfo", status, "Unable to get CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE of device");
    
+   status = clGetDeviceInfo(ip_OpenCLDevice->GetDeviceId(), CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(deviceMaxWorkGroupSize), &deviceMaxWorkGroupSize, NULL);
+   OpenCLErrorChecker::ExitIfError("clGetDeviceInfo", status, "Unable to get CL_DEVICE_MAX_WORK_GROUP_SIZE of device");
+   
    // get a kernel object handle for a kernel with the given name
    im_OpenCLKernel = clCreateKernel(im_Program, kernelName, &status);
    OpenCLErrorChecker::ExitIfError("clCreateOpenCLKernel", status, "kernelName: %s", kernelName);
-
-   status = clGetKernelWorkGroupInfo(im_OpenCLKernel, ip_OpenCLDevice->GetDeviceId(), CL_KERNEL_WORK_GROUP_SIZE,
-                                     sizeof(ii_KernelWorkGroupSize), &ii_KernelWorkGroupSize, NULL);
-   OpenCLErrorChecker::ExitIfError("clGetKernelWorkGroupInfo", status, "kernelName: %s  argument CL_KERNEL_WORK_GROUP_SIZE", kernelName);
     
    status = clGetKernelWorkGroupInfo(im_OpenCLKernel, ip_OpenCLDevice->GetDeviceId(), CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE,
                                      sizeof(workGroupSizeMultiple), &workGroupSizeMultiple, NULL);
@@ -122,13 +122,14 @@ OpenCLKernel::OpenCLKernel(GpuDevice *device, const char *kernelName, const char
    il_DeviceMaxMemAllocSize = deviceMaxMemAllocSize;
    ii_DeviceLocalMemorySize = deviceLocalMemorySize;
    ii_DeviceMaxConstantBufferSize = deviceMaxConstantBufferSize;
+   ii_DeviceMaxWorkGroupSize = deviceMaxWorkGroupSize;
    ii_LocalMemorySize = localMemorySize;
    ii_PrivateMemorySize = privateMemorySize;
    ii_WorkGroupSizeMultiple = workGroupSizeMultiple;
       
    computeUnits = ip_OpenCLDevice->GetMaxComputeUnits();
 
-   ii_WorkGroupSize = computeUnits * ii_KernelWorkGroupSize;
+   ii_WorkGroupSize = computeUnits * ii_DeviceMaxWorkGroupSize;
    
    ie_EventKernel = clCreateUserEvent(ip_OpenCLDevice->GetContext(), &status);
    OpenCLErrorChecker::ExitIfError("clCreateUserEvent", status, "kernelName: %s  create user event", kernelName);
@@ -181,6 +182,11 @@ void  *OpenCLKernel::AddCpuArgument(const char *name, uint32_t size, uint32_t co
 void  *OpenCLKernel::AddGpuArgument(const char *name, uint32_t size, uint32_t count)
 {
    return AddArgument(name, size, count, NULL, CL_MEM_WRITE_ONLY);
+}
+
+void  *OpenCLKernel::AddGpuArgument(const char *name, uint32_t size, uint32_t count, void *cpuMemory)
+{
+   return AddArgument(name, size, count, cpuMemory, CL_MEM_WRITE_ONLY);
 }
 
 void  *OpenCLKernel::AddSharedArgument(const char *name, uint32_t size, uint32_t count)
@@ -278,7 +284,7 @@ void OpenCLKernel::PrintStatistics(uint64_t bytesPerWorkGroup)
       theApp->WriteToConsole(COT_OTHER, "CL_DEVICE_MAX_MEM_ALLOC_SIZE = %" PRIu64"", il_DeviceMaxMemAllocSize);
       theApp->WriteToConsole(COT_OTHER, "CL_DEVICE_LOCAL_MEM_SIZE = %u", ii_DeviceLocalMemorySize);
       theApp->WriteToConsole(COT_OTHER, "CL_DEVICE_MAX_CONSTANT_BUFFER_SIZE = %u", ii_DeviceMaxConstantBufferSize);
-      theApp->WriteToConsole(COT_OTHER, "CL_KERNEL_WORK_GROUP_SIZE = %u", (uint32_t) ii_KernelWorkGroupSize);
+      theApp->WriteToConsole(COT_OTHER, "CL_DEVICE_MAX_WORK_GROUP_SIZE = %u", (uint32_t) ii_DeviceMaxWorkGroupSize);
       theApp->WriteToConsole(COT_OTHER, "CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE = %u", ii_WorkGroupSizeMultiple);
       theApp->WriteToConsole(COT_OTHER, "CL_KERNEL_LOCAL_MEM_SIZE = %u", ii_LocalMemorySize);
       theApp->WriteToConsole(COT_OTHER, "CL_KERNEL_PRIVATE_MEM_SIZE = %u", ii_PrivateMemorySize);
@@ -286,7 +292,7 @@ void OpenCLKernel::PrintStatistics(uint64_t bytesPerWorkGroup)
       theApp->WriteToConsole(COT_OTHER, "GPU global bytes allocated = %" PRIu64"", ip_OpenCLDevice->GetGpuBytes());
       
       if (privateBytes > 0)
-         theApp->WriteToConsole(COT_OTHER, "GPU private bytes allocated = %" PRIu64"", bytesPerWorkGroup * ii_KernelWorkGroupSize);
+         theApp->WriteToConsole(COT_OTHER, "GPU private bytes allocated = %" PRIu64"", bytesPerWorkGroup * ii_DeviceMaxWorkGroupSize);
    }
 }
 
@@ -335,7 +341,7 @@ void OpenCLKernel::SetGPUInput(void)
       
       status = clEnqueueWriteBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 0, NULL, &ie_EventWrite);
 
-      OpenCLErrorChecker::ExitIfError("clEnqueueWriteBuffer", status, "argument: %s", ka->name);
+      OpenCLErrorChecker::ExitIfError("clEnqueueWriteBuffer", status, "argument: %s  bytes: %u", ka->name, ka->bytes);
    }
 }
 
@@ -354,7 +360,7 @@ void OpenCLKernel::GetGPUOutput(void)
            
       status = clEnqueueReadBuffer(im_CommandQueue, ka->gpuBuffer, CL_TRUE, 0, ka->bytes, ka->cpuBuffer, 1, &ie_EventKernel, &ie_EventRead);
 
-      OpenCLErrorChecker::ExitIfError("clEnqueueReadBuffer", status, "argument: %s", ka->name);
+      OpenCLErrorChecker::ExitIfError("clEnqueueReadBuffer", status, "argument: %s  bytes: %u", ka->name, ka->bytes);
 
       clWaitForEvents(1, &ie_EventRead);
    }

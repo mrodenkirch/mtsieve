@@ -50,6 +50,7 @@ public:
    uint64_t          GetMaxK(void) { return il_MaxK; };
    uint32_t          GetN(void) { return ii_N; };
    uint32_t          GetMaxGpuFactors(void) { return ii_MaxGpuFactors; };
+   uint32_t          GetWorkGroups(void) { return ii_WorkGroups; };
    uint32_t          GetVectorSize(void) { return ii_VectorSize; };
    uint32_t          VerifyGpuCalculations(void) { return ib_VerifyGpuCalculations; };
    
@@ -88,6 +89,7 @@ private:
    bool              ib_TestTerms;
    bool              ib_WriteWhenDone;
    uint32_t          ii_MaxGpuFactors;
+   uint32_t          ii_WorkGroups;
    uint32_t          ii_VectorSize;
    bool              ib_VerifyGpuCalculations;
    ;

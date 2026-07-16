@@ -52,6 +52,7 @@ DMDivisorGpuWorker::DMDivisorGpuWorker(uint32_t myId, App *theApp) : Worker(myId
    ii_FactorCount = (uint32_t *) ip_Kernel->AddSharedArgument("factorCount", sizeof(uint32_t), 2);
    il_FactorList = (uint64_t *) ip_Kernel->AddGpuArgument("factorList", sizeof(uint64_t), 2*ii_MaxGpuFactors);
 
+   ip_Kernel->PrintStatistics(0);
    
    // The thread can't start until initialization is done
    ib_Initialized = true;
