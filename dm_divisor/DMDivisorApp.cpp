@@ -27,7 +27,7 @@
 #define APP_NAME        "dmdsieve"
 #endif
 
-#define APP_VERSION     "2.0"
+#define APP_VERSION     "2.0.1"
 
 #define MERSENNE_PRIMES    52
 

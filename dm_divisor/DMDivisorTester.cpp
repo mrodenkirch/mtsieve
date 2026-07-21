@@ -68,19 +68,19 @@ uint32_t  DMDivisorTester::TestWithCpu(std::vector<std::vector<bool>> km40, std:
    time_t   startTime, currentTime;
    uint32_t factorsFound = 0;
    FILE    *fPtr;
-   mpz_t    rem, mTwo, mMp, mMpPlus1, kTemp, factor;
+   mpz_t    rem, mTwo, mp, mpP1, kTemp, dmf;
    lastCheckPointTime = startTime = currentTime = time(NULL);
             
    mpz_init(rem);
    mpz_init(mTwo);
-   mpz_init(mMp);
-   mpz_init(mMpPlus1);
+   mpz_init(mp);
+   mpz_init(mpP1);
    mpz_init(kTemp);
-   mpz_init(factor);
+   mpz_init(dmf);
    
-   mpz_set_ui(mMpPlus1, 2);
-   mpz_pow_ui(mMpPlus1, mMpPlus1, ii_N);
-   mpz_sub_ui(mMp, mMpPlus1, 1);
+   mpz_set_ui(mpP1, 2);
+   mpz_pow_ui(mpP1, mpP1, ii_N);
+   mpz_sub_ui(mp, mpP1, 1);
    mpz_set_ui(mTwo, 2);
 
    for (uint64_t k=il_MinK; k<=il_MaxK; k++)
@@ -114,12 +114,12 @@ uint32_t  DMDivisorTester::TestWithCpu(std::vector<std::vector<bool>> km40, std:
       mpz_set_ui(kTemp, k);
 #endif
 
-      mpz_mul(factor, kTemp, mMp);
-      mpz_mul_ui(factor, factor, 2);
-      mpz_add_ui(factor, factor, 1);
+      mpz_mul(dmf, kTemp, mp);
+      mpz_mul_ui(dmf, dmf, 2);
+      mpz_add_ui(dmf, dmf, 1);
 
-      // Compute 2^(2^n) % factor.  If == 2, then we have a factor of 2^(2^n-1)-1.
-      mpz_powm(rem, mTwo, mMpPlus1, factor);
+      // Compute 2^(2^n) % dmf.  If == 2, then we have a factor of 2^(2^n-1)-1.
+      mpz_powm(rem, mTwo, mpP1, dmf);
 
       if (mpz_cmp_ui(rem, 2) == 0)
       {
@@ -142,10 +142,10 @@ uint32_t  DMDivisorTester::TestWithCpu(std::vector<std::vector<bool>> km40, std:
 
    mpz_clear(rem);
    mpz_clear(mTwo);
-   mpz_clear(mMp);
-   mpz_clear(mMpPlus1);
+   mpz_clear(mp);
+   mpz_clear(mpP1);
    mpz_clear(kTemp);
-   mpz_clear(factor);
+   mpz_clear(dmf);
    
    return factorsFound;
 }
@@ -421,22 +421,26 @@ void  DMDivisorTester::dmm_mget_stride(mpz_t r, uint32_t *a, unsigned len_a, uns
 
 void  DMDivisorTester::VerifyGpuCalculations(uint32_t *bufferOut, uint32_t termsAccumulated)
 {
-   mpz_t    temp1, temp2, temp3, temp4, kTemp, rTemp, bTemp;
-   char     buffer1[40], buffer2[40];
+   mpz_t    cpuRem, gpuRem, mTwo, mp, mpP1, kTemp, dmf;
+   mpz_t    bTemp, aTemp, qTemp;
    uint32_t vectorSize = ip_DMDivisorApp->GetVectorSize();
    uint32_t termInVector = 0;
 
-   srand(time(NULL));
-   
-   mpz_init_set_ui(temp1, 2);
-   mpz_init_set_ui(temp2, 1);
-   mpz_mul_2exp(temp2, temp2, ii_N); // 2^p
-   
-   mpz_init(temp3);
-   mpz_init(temp4);
+   mpz_init(cpuRem);
+   mpz_init(gpuRem);
+   mpz_init(mTwo);
+   mpz_init(mp);
+   mpz_init(mpP1);
+   mpz_init(dmf);
    mpz_init(kTemp);
-   mpz_init(rTemp);
    mpz_init(bTemp);
+   mpz_init(aTemp);
+   mpz_init(qTemp);
+   
+   mpz_set_ui(mpP1, 2);
+   mpz_pow_ui(mpP1, mpP1, ii_N);    // mpP1 = 2^n
+   mpz_sub_ui(mp, mpP1, 1);         // mp = (2^n-1)
+   mpz_set_ui(mTwo, 2);
 
    uint32_t *ptr_tmp = bufferOut;
    
@@ -452,56 +456,40 @@ void  DMDivisorTester::VerifyGpuCalculations(uint32_t *bufferOut, uint32_t terms
       mpz_set_ui(kTemp, il_k[kIdx]);
 #endif
 
-      // rebuild the modulus
-      mpz_mul_2exp(temp3, kTemp, ii_N);
-      mpz_sub(temp3, temp3, kTemp);  // Mp * k
-      mpz_add(temp3, temp3, temp3); // 2 * Mp * k
-      mpz_add_ui(temp3, temp3, 1);     // q = 1 + 2 * Mp * k
+      mpz_mul(dmf, kTemp, mp);
+      mpz_mul_ui(dmf, dmf, 2);
+      mpz_add_ui(dmf, dmf, 1);            // dmf = 2*k*mp+1
 
-      // recompute 2^(2^Mp)-2 mod q
-      mpz_powm(temp4, temp1, temp2, temp3);
-      mpz_sub_ui(temp4, temp4, 2);
-      mpz_mod(temp4, temp4, temp3);
-      
+      mpz_powm(cpuRem, mTwo, mpP1, dmf);  // rem = (2^mp-1)%dmf
+      mpz_sub_ui(cpuRem, cpuRem, 2);
+
       // get GPU output
-      dmm_mget_stride(rTemp, &ptr_tmp[termInVector], dmm->len_q, vectorSize); // exponentiation output data
+      dmm_mget_stride(qTemp, &ptr_tmp[termInVector], dmm->len_q, vectorSize); // output q
       dmm_mget_stride(bTemp, &ptr_tmp[termInVector + vectorSize * dmm->len_q], K_LENGTH, vectorSize); // output b
 
       // convert from montgomery r = (r * a^2) % q
-      mpz_add_ui(bTemp, bTemp, 1); // a = b + 1 with q = (a << s) - b
+      mpz_add_ui(aTemp, bTemp, 1);        // a = b + 1 with q = (a << s) - b
+      mpz_div_2exp(aTemp, aTemp, 1);      // rebuild k from a
 
-      mpz_mul(rTemp, rTemp, bTemp);
-      mpz_mul(rTemp, rTemp, bTemp);
-      mpz_mod(rTemp, rTemp, temp3);
+      if (mpz_cmp(aTemp, kTemp) != 0)
+         gmp_printf("Was expecting k = %Zd, but extracted %Zd\n", kTemp, aTemp);
+
+      mpz_add_ui(aTemp, bTemp, 1); // a = b + 1 with q = (a << s) - b
       
-      mpz_div_2exp(bTemp, bTemp, 1);
-      gmp_sprintf(buffer1, "%Zd", bTemp);
-      sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
-
-      if (strcmp(buffer1, buffer2) != 0)
-         FatalError("Was expecting k = %s, but extracted %s\n", buffer2, buffer1);
-
-      // compare GPU output  and calculations
-      if (mpz_cmp(rTemp, temp4) != 0)
+      mpz_mul(gpuRem, aTemp, aTemp);
+      mpz_mod(gpuRem, gpuRem, dmf);
+      mpz_mul(gpuRem, gpuRem, qTemp);
+      mpz_mod(gpuRem, gpuRem, dmf);
+      
+      // compare computed value from GPU with computed value from CPU
+      if (mpz_cmp(gpuRem, cpuRem) != 0)
       {
          printf("\nCalculation doesn't match at iteration %u of %u\n",  kIdx, termsAccumulated);
+         
          gmp_printf("k        : %Zd\n", kTemp);
-         gmp_printf("Computed : %Zd\n", rTemp);
-         gmp_printf("Expected : %Zd\n", temp4);
+         gmp_printf("Computed : %Zd\n", gpuRem);
+         gmp_printf("Expected : %Zd\n", cpuRem);
 
-         printf("2^m-1 : ");
-         for (uint32_t k = 0; k < dmm->len_q; k++)
-         {
-             // should be 2^MP-2 % q in montgomery form
-             printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
-         }
-         printf("\nb     :");
-         for (uint32_t k = dmm->len_q; k < dmm->len_q + K_LENGTH; k++)
-         {
-             // should be b from modulus (b+1)<<s-b
-             printf("%8.8" PRIx32 " ", ptr_tmp[termInVector + k * vectorSize]);
-         }
-         printf("\n");
          FatalError("Non-matching calculation");
       }
 
@@ -512,13 +500,16 @@ void  DMDivisorTester::VerifyGpuCalculations(uint32_t *bufferOut, uint32_t terms
       }
    }
 
-   mpz_clear(temp1);
-   mpz_clear(temp2);   
-   mpz_clear(temp3);
-   mpz_clear(temp4);
+   mpz_clear(cpuRem);
+   mpz_clear(gpuRem);
+   mpz_clear(mTwo);
+   mpz_clear(mp);
+   mpz_clear(mpP1);
+   mpz_clear(dmf);
    mpz_clear(kTemp);
-   mpz_clear(rTemp);
    mpz_clear(bTemp);
+   mpz_clear(aTemp);
+   mpz_clear(qTemp);
 }
 
 uint32_t DMDivisorTester::CheckForGpuFactor(uint32_t *bufferOut, uint32_t termsAccumulated)
