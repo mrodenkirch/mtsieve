@@ -58,8 +58,10 @@ void  DMDivisorTester::TestTerms(std::vector<std::vector<bool>> km40, std::vecto
       }
    }
 
+   uint64_t totalSeconds = endTime - startTime;
+
    ip_DMDivisorApp->WriteToConsole(COT_OTHER, "Double-Mersenne divisibility checking completed in %" PRIu64" seconds.  %u factors found                                ",
-                  (endTime - startTime), factorsFound);
+                  totalSeconds, factorsFound);
 }
 
 uint32_t  DMDivisorTester::TestWithCpu(std::vector<std::vector<bool>> km40, std::vector<std::vector<bool>> km41, uint64_t &termsEvaluated, uint64_t &termsTested)
@@ -564,8 +566,7 @@ uint32_t DMDivisorTester::CheckForGpuFactor(uint32_t *bufferOut, uint32_t termsA
          mpz_add_ui(tmp2, tmp1, 1);
          mpz_div_2exp(tmp2, tmp2, 1);
          gmp_sprintf(buffer1, "%Zd", tmp2);
-
-         sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
+         gmp_sprintf(buffer2, "%" PRIu64"", il_k[kIdx]);
 
          if (strcmp(buffer1, buffer2) != 0)
             FatalError("Was expecting k = %s, but extracted %s\n", buffer2, buffer1);
