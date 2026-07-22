@@ -710,10 +710,9 @@ void  App::DeleteWorkers(void)
 {
    for (uint32_t ii=0; ii<=ii_TotalWorkerCount; ii++)
    {
-      // ip_Worker[0] is the special CPU worker (if we need one)
-      if (ii == 0 && ip_Workers[0] == NULL)
+      if (ip_Workers[ii] == NULL) 
          continue;
-            
+
       ip_Workers[ii]->CleanUp();
 
       delete ip_Workers[ii];
