@@ -380,15 +380,32 @@ void  DMDivisorTester::dmm_next(uint64_t k)
    dmm->len_b = (mpz_sizeinbase(dmm->a, 2) + 31) / 32;
 
    // two = 2/(a^2) % q in montgomery mode
+#if 0
    mpz_mul(tmp1, dmm->a, dmm->a);
    uint32_t zz = mpz_invert(dmm->i, tmp1, dmm->q); // TODO : much faster way
    if (zz == 0)
-   {
-      printf("something isn't right\n");
-      exit(0);
-   }
+      FatalError("something isn't right\n");
+   
    mpz_mul_2exp(tmp1, dmm->i, 1);
    mpz_mod(dmm->two, tmp1, dmm->q);        
+#else
+   // faster way
+   // let tmp2 = (2^s-1)
+   // let tmp1 = (2^s-1) mod a
+   mpz_set_ui(tmp2, 1);
+   mpz_mul_2exp(tmp1, tmp2, ii_N);
+   mpz_sub_ui(tmp2, tmp1, 1);
+   mpz_mod(tmp1, tmp2, dmm->a);  // TODO : mpz_powm(2, s, a) - 1    might be faster than (2^s-1) % a
+
+   // (1/(a^2)) mod q = tmp1 * tmp2 - (tmp2 - tmp1 ) / a
+   mpz_mul(dmm->i, tmp2, tmp1);
+   mpz_sub(tmp2, tmp2, tmp1);
+   mpz_divexact(tmp2, tmp2, dmm->a);
+   mpz_sub(dmm->i, dmm->i, tmp2);    
+   // (2/(a^2)) mod q = (2 * (1/(a^2))) % q
+   mpz_add(dmm->two, dmm->i, dmm->i);
+   mpz_mod(dmm->two, dmm->two, dmm->q);    
+#endif
 }
 
 // copy GMP number to buffer with 0 padding if needed

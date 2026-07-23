@@ -315,7 +315,7 @@ static void mmclv_mul_a2(__global v32_t *r, uint *len_r, __global v32_t *a, uint
         a1 = a[i];
         t = a0 * b1;
         cc0 += t;
-        cc1 = MMCL_ZERO - mmclv_isless(cc0, t);
+        cc1 -= mmclv_isless(cc0, t);
         cc2 = mul_hi(a0, b1);
 
         t = a1 * b0;
@@ -1110,6 +1110,7 @@ static void mmclv_fold(uint *len_t, struct mmclv_t *p)
 //    p->t1
 //
 // complexity moves from (1/2 n^2) to (3/8 n^2)
+// complexity moves from (3/8 n^2) to (9/32 n^2)    (recursively)
 // ----------------------------------------------------------------
 
 static void mmclv_k2square(uint *len_t1, uint len_t0, struct mmclv_t *p)
